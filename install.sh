@@ -2,29 +2,24 @@
 set -e
 
 echo "=========================================="
-echo "   ⚡ Installing MinxPanel Pro Edition   "
+echo "  ⚡ Updating MinxPanel Pro (Live API)    "
 echo "=========================================="
 
-mkdir -p /data/panel /data/server /data/backups /data/java
+mkdir -p /data/panel /data/server /data/backups /data/java /data/tunnels
 
-# 1. Install Java 21 if not already installed
+# 1. Install Java 21 if missing
 cd /data/java
 if [ ! -d "jdk21" ]; then
-  echo "[1/4] Downloading Portable Java 21..."
   curl -sL "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse" -o jdk21.tar.gz
-  tar -xzf jdk21.tar.gz
-  mv jdk-21* jdk21
-  rm -f jdk21.tar.gz
+  tar -xzf jdk21.tar.gz && mv jdk-21* jdk21 && rm -f jdk21.tar.gz
 fi
 
 # 2. Install Node.js dependencies
-echo "[2/4] Installing Panel Packages..."
 cd /data/panel
 npm init -y >/dev/null 2>&1
 npm install express multer adm-zip >/dev/null 2>&1
 
-# 3. Write Full Backend (server.js)
-echo "[3/4] Writing MinxPanel Backend (server.js)..."
+# 3. Write Updated Backend (server.js)
 cat << 'EOF_SERVER' > /data/panel/server.js
 const express = require("express");
 const fs = require("fs");
@@ -41,21 +36,30 @@ app.use(express.json({ limit: "50mb" }));
 const SERVER_DIR = "/data/server";
 const BACKUP_DIR = "/data/backups";
 const JAVA_DIR = "/data/java";
+const TUNNEL_DIR = "/data/tunnels";
 const CONFIG_FILE = "/data/panel/config.json";
 
-fs.mkdirSync(SERVER_DIR, { recursive: true });
-fs.mkdirSync(BACKUP_DIR, { recursive: true });
-fs.mkdirSync(JAVA_DIR, { recursive: true });
+[SERVER_DIR, BACKUP_DIR, JAVA_DIR, TUNNEL_DIR].forEach(d => fs.mkdirSync(d, { recursive: true }));
 
-let config = { ram: "2048M", javaPath: "/data/java/jdk21/bin/java", mcVersion: "Unknown", port: 25565 };
+let config = {
+  ram: "2048M",
+  javaPath: "/data/java/jdk21/bin/java",
+  mcVersion: "Unknown",
+  port: 25565,
+  playitKey: "",
+  minekubeCmd: ""
+};
 if (fs.existsSync(CONFIG_FILE)) {
   try { config = { ...config, ...JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")) }; } catch (e) {}
 }
 const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
 
 let mcProcess = null;
+let playitProcess = null;
+let minekubeProcess = null;
 let serverStatus = "OFFLINE";
 let consoleLogs = ["[MinxPanel] Control Panel Initialized. Ready to launch server."];
+let tunnelLogs = ["[Tunnel] No tunnel running."];
 let onlinePlayers = [];
 
 const addLog = (line) => {
@@ -68,6 +72,13 @@ const addLog = (line) => {
   if (joinMatch && !onlinePlayers.includes(joinMatch[1])) onlinePlayers.push(joinMatch[1]);
   const leftMatch = clean.match(/(\w+) lost connection/);
   if (leftMatch) onlinePlayers = onlinePlayers.filter(p => p !== leftMatch[1]);
+};
+
+const addTunnelLog = (line) => {
+  const clean = line.toString().trim();
+  if (!clean) return;
+  tunnelLogs.push(clean);
+  if (tunnelLogs.length > 100) tunnelLogs.shift();
 };
 
 function downloadFile(fileUrl, destPath) {
@@ -90,7 +101,15 @@ function downloadFile(fileUrl, destPath) {
 
 // STATUS & CONSOLE
 app.get("/api/status", (req, res) => {
-  res.json({ status: serverStatus, players: onlinePlayers, logs: consoleLogs, config });
+  res.json({
+    status: serverStatus,
+    players: onlinePlayers,
+    logs: consoleLogs,
+    tunnelLogs,
+    playitRunning: !!playitProcess,
+    minekubeRunning: !!minekubeProcess,
+    config
+  });
 });
 
 app.post("/api/power", (req, res) => {
@@ -132,6 +151,111 @@ app.post("/api/command", (req, res) => {
   addLog(`> ${cmd}`);
   mcProcess.stdin.write(cmd + "\n");
   res.json({ ok: true });
+});
+
+// LIVE PAPERMC VERSIONS LIST (AUTO-FETCH ALL VERSIONS + NEW ONES)
+app.get("/api/versions/list", async (req, res) => {
+  try {
+    const r = await fetch("https://api.papermc.io/v2/projects/paper");
+    const data = await r.json();
+    // Reverse so newest (26.3, 26.2, 26.1.2, 26.1, 1.21.11...) appear first
+    const versions = (data.versions || []).slice().reverse();
+    res.json({ versions });
+  } catch (e) {
+    res.status(500).json({ error: "Failed to fetch PaperMC versions: " + e.message });
+  }
+});
+
+app.post("/api/version/install", async (req, res) => {
+  try {
+    const { version, url } = req.body;
+    let dlUrl = url;
+    if (!dlUrl) {
+      const apiRes = await fetch(`https://api.papermc.io/v2/projects/paper/versions/${version}/builds`);
+      const data = await apiRes.json();
+      if (!data.builds || !data.builds.length) return res.status(400).json({ error: "Version not found on PaperMC" });
+      const latest = data.builds[data.builds.length - 1];
+      dlUrl = `https://api.papermc.io/v2/projects/paper/versions/${version}/builds/${latest.build}/downloads/${latest.downloads.application.name}`;
+    }
+    await downloadFile(dlUrl, path.join(SERVER_DIR, "server.jar"));
+    config.mcVersion = version;
+    saveConfig();
+    res.json({ ok: true, version });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+app.post("/api/java/install", async (req, res) => {
+  try {
+    const { javaVer } = req.body;
+    const targetDir = path.join(JAVA_DIR, `jdk${javaVer}`);
+    if (!fs.existsSync(targetDir)) {
+      const url = `https://api.adoptium.net/v3/binary/latest/${javaVer}/ga/linux/x64/jdk/hotspot/normal/eclipse`;
+      const tgz = path.join(JAVA_DIR, `jdk${javaVer}.tar.gz`);
+      await downloadFile(url, tgz);
+      fs.mkdirSync(targetDir, { recursive: true });
+      execSync(`tar -xzf "${tgz}" -C "${targetDir}" --strip-components=1 && rm "${tgz}"`);
+    }
+    config.javaPath = path.join(targetDir, "bin/java");
+    saveConfig();
+    res.json({ ok: true, javaPath: config.javaPath });
+  } catch (e) { res.status(400).json({ error: "Java " + req.body.javaVer + " install failed: " + e.message }); }
+});
+
+// TUNNELS: PLAYIT.GG & MINEKUBE
+app.post("/api/tunnel/playit", async (req, res) => {
+  try {
+    const { action, secretKey } = req.body;
+    if (action === "stop") {
+      if (playitProcess) { playitProcess.kill(); playitProcess = null; }
+      addTunnelLog("[Playit.gg] Stopped.");
+      return res.json({ ok: true });
+    }
+    if (playitProcess) return res.json({ error: "Playit.gg already running!" });
+    if (secretKey !== undefined) { config.playitKey = secretKey.trim(); saveConfig(); }
+
+    const binPath = path.join(TUNNEL_DIR, "playit-linux-amd64");
+    if (!fs.existsSync(binPath)) {
+      addTunnelLog("[Playit.gg] Downloading playit agent...");
+      await downloadFile("https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-linux-amd64", binPath);
+      fs.chmodSync(binPath, 0o755);
+    }
+    const args = config.playitKey ? ["--secret", config.playitKey] : [];
+    addTunnelLog("[Playit.gg] Starting tunnel" + (config.playitKey ? " with Secret Key..." : " (check claim link below)..."));
+    playitProcess = spawn(binPath, args, { cwd: TUNNEL_DIR });
+    playitProcess.stdout.on("data", d => d.toString().split("\n").forEach(addTunnelLog));
+    playitProcess.stderr.on("data", d => d.toString().split("\n").forEach(addTunnelLog));
+    playitProcess.on("close", () => { playitProcess = null; addTunnelLog("[Playit.gg] Exited."); });
+    res.json({ ok: true });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+app.post("/api/tunnel/minekube", async (req, res) => {
+  try {
+    const { action, customCmd } = req.body;
+    if (action === "stop") {
+      if (minekubeProcess) { minekubeProcess.kill(); minekubeProcess = null; }
+      addTunnelLog("[MineKube] Stopped.");
+      return res.json({ ok: true });
+    }
+    if (minekubeProcess) return res.json({ error: "MineKube tunnel already running!" });
+    if (!customCmd || !customCmd.trim()) return res.json({ error: "Please enter your MineKube Gate/Connect command or token!" });
+
+    config.minekubeCmd = customCmd.trim();
+    saveConfig();
+
+    const gateBin = path.join(TUNNEL_DIR, "gate");
+    if (!fs.existsSync(gateBin) && customCmd.includes("gate")) {
+      addTunnelLog("[MineKube] Downloading MineKube Gate binary...");
+      await downloadFile("https://github.com/minekube/gate/releases/latest/download/gate_linux_amd64", gateBin);
+      fs.chmodSync(gateBin, 0o755);
+    }
+    addTunnelLog("[MineKube] Starting MineKube connection...");
+    minekubeProcess = spawn("/bin/bash", ["-c", `export PATH=${TUNNEL_DIR}:$PATH; ${config.minekubeCmd}`], { cwd: TUNNEL_DIR });
+    minekubeProcess.stdout.on("data", d => d.toString().split("\n").forEach(addTunnelLog));
+    minekubeProcess.stderr.on("data", d => d.toString().split("\n").forEach(addTunnelLog));
+    minekubeProcess.on("close", () => { minekubeProcess = null; addTunnelLog("[MineKube] Exited."); });
+    res.json({ ok: true });
+  } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
 // FILE MANAGER
@@ -221,42 +345,6 @@ app.get("/api/files/download", (req, res) => {
   catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-// VERSION CHANGER & JAVA
-app.post("/api/version/install", async (req, res) => {
-  try {
-    const { version, url } = req.body;
-    let dlUrl = url;
-    if (!dlUrl) {
-      const apiRes = await fetch(`https://api.papermc.io/v2/projects/paper/versions/${version}/builds`);
-      const data = await apiRes.json();
-      if (!data.builds || !data.builds.length) return res.status(400).json({ error: "Version not found on PaperMC" });
-      const latest = data.builds[data.builds.length - 1];
-      dlUrl = `https://api.papermc.io/v2/projects/paper/versions/${version}/builds/${latest.build}/downloads/${latest.downloads.application.name}`;
-    }
-    await downloadFile(dlUrl, path.join(SERVER_DIR, "server.jar"));
-    config.mcVersion = version;
-    saveConfig();
-    res.json({ ok: true, version });
-  } catch (e) { res.status(400).json({ error: e.message }); }
-});
-
-app.post("/api/java/install", async (req, res) => {
-  try {
-    const { javaVer } = req.body;
-    const targetDir = path.join(JAVA_DIR, `jdk${javaVer}`);
-    if (!fs.existsSync(targetDir)) {
-      const url = `https://api.adoptium.net/v3/binary/latest/${javaVer}/ga/linux/x64/jdk/hotspot/normal/eclipse`;
-      const tgz = path.join(JAVA_DIR, `jdk${javaVer}.tar.gz`);
-      await downloadFile(url, tgz);
-      fs.mkdirSync(targetDir, { recursive: true });
-      execSync(`tar -xzf "${tgz}" -C "${targetDir}" --strip-components=1 && rm "${tgz}"`);
-    }
-    config.javaPath = path.join(targetDir, "bin/java");
-    saveConfig();
-    res.json({ ok: true, javaPath: config.javaPath });
-  } catch (e) { res.status(400).json({ error: "Java " + req.body.javaVer + " install failed: " + e.message }); }
-});
-
 // PLUGIN MANAGER
 app.get("/api/plugins/search", async (req, res) => {
   try {
@@ -330,7 +418,7 @@ app.post("/api/properties", (req, res) => {
   res.json({ ok: true });
 });
 
-// BACKUPS & SMART LINK IMPORTER
+// BACKUPS
 app.get("/api/backups", (req, res) => {
   const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith(".zip")).map(name => {
     const stat = fs.statSync(path.join(BACKUP_DIR, name));
@@ -397,8 +485,7 @@ app.get("/", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
 app.listen(8080, () => console.log("MinxPanel running on port 8080"));
 EOF_SERVER
 
-# 4. Write Premium Dark Theme Frontend (index.html)
-echo "[4/4] Writing Premium Dark UI (index.html)..."
+# 4. Write Updated Premium Dark UI (index.html)
 cat << 'EOF_HTML' > /data/panel/index.html
 <!DOCTYPE html>
 <html lang="en">
@@ -468,7 +555,7 @@ cat << 'EOF_HTML' > /data/panel/index.html
   <button onclick="showTab('plugins', this)">🧩 Plugins</button>
   <button onclick="showTab('properties', this)">⚙️ Properties</button>
   <button onclick="showTab('backups', this)">💾 Backups</button>
-  <button onclick="showTab('settings', this)">🛠️ Settings</button>
+  <button onclick="showTab('settings', this)">🌐 Tunnels & Settings</button>
 </nav>
 
 <main>
@@ -514,31 +601,22 @@ cat << 'EOF_HTML' > /data/panel/index.html
       <div class="row">
         <button class="btn btn-dark" onclick="installJava(8)">Java 8</button>
         <button class="btn btn-dark" onclick="installJava(17)">Java 17</button>
-        <button class="btn" onclick="installJava(21)">Java 21 (Recommended)</button>
-        <button class="btn btn-dark" onclick="installJava(25)">Java 25 (Latest)</button>
+        <button class="btn" onclick="installJava(21)">Java 21</button>
+        <button class="btn btn-green" onclick="installJava(25)">Java 25 (For 26.x+)</button>
       </div>
     </div>
     <div class="card">
-      <h3 style="margin-bottom:10px">📦 PaperMC / Server Version Changer (All Versions up to 26.3)</h3>
+      <div class="row" style="justify-content:space-between">
+        <h3>📦 All PaperMC Versions (Auto-Updated Live)</h3>
+        <button class="btn btn-dark" onclick="loadPaperVersions()">🔄 Refresh List</button>
+      </div>
       <div class="row">
-        <select id="mcVerSelect">
-          <option value="1.21.4">Paper 1.21.4</option>
-          <option value="1.21.3">Paper 1.21.3</option>
-          <option value="1.21.1">Paper 1.21.1</option>
-          <option value="1.20.6">Paper 1.20.6</option>
-          <option value="1.20.4">Paper 1.20.4</option>
-          <option value="1.20.1">Paper 1.20.1</option>
-          <option value="1.19.4">Paper 1.19.4</option>
-          <option value="1.18.2">Paper 1.18.2</option>
-          <option value="1.16.5">Paper 1.16.5</option>
-          <option value="1.12.2">Paper 1.12.2</option>
-          <option value="1.8.8">Paper 1.8.8</option>
-        </select>
+        <select id="mcVerSelect"><option>Loading all PaperMC versions...</option></select>
         <button class="btn btn-green" onclick="installPaper(document.getElementById('mcVerSelect').value)">Install Selected Paper</button>
       </div>
       <div class="row">
-        <input type="text" id="customVerInput" placeholder="Or type any version (e.g. 1.21.5, 1.17.1) or custom JAR URL">
-        <button class="btn" onclick="installCustomVer()">Install Custom / Any Version</button>
+        <input type="text" id="customVerInput" placeholder="Or paste custom Server JAR URL">
+        <button class="btn" onclick="installCustomVer()">Install Custom JAR</button>
       </div>
     </div>
   </div>
@@ -577,7 +655,32 @@ cat << 'EOF_HTML' > /data/panel/index.html
 
   <div id="tab-settings" class="tab">
     <div class="card">
-      <h3 style="margin-bottom:12px">🛠️ Server & Panel Settings</h3>
+      <h3 style="margin-bottom:10px">🌐 Option 1: Playit.gg Direct Tunnel (Secret Key)</h3>
+      <p style="color:var(--muted);font-size:0.85rem;margin-bottom:10px">Paste your Playit.gg Secret Key (from Docker/Agent setup) to connect directly without extra setup:</p>
+      <div class="row">
+        <input type="text" id="playitKeyInput" placeholder="Paste Playit.gg Secret Key here...">
+        <button class="btn btn-green" onclick="controlPlayit('start')">▶ Connect Playit.gg</button>
+        <button class="btn btn-red" onclick="controlPlayit('stop')">⏹ Stop</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:10px">🚀 Option 2: MineKube / Alternative Tunnel</h3>
+      <p style="color:var(--muted);font-size:0.85rem;margin-bottom:10px">If you don't want to use Playit.gg, enter your MineKube Gate/Connect command or token here:</p>
+      <div class="row">
+        <input type="text" id="minekubeCmdInput" placeholder="e.g. gate --token YOUR_MINEKUBE_TOKEN">
+        <button class="btn btn-green" onclick="controlMinekube('start')">▶ Connect MineKube</button>
+        <button class="btn btn-red" onclick="controlMinekube('stop')">⏹ Stop</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:8px">📡 Live Tunnel Logs & Claim URL</h3>
+      <div id="tunnelBox" class="console-box" style="height:160px"></div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:12px">🛠️ Server RAM & Port Settings</h3>
       <div class="prop-grid">
         <div class="prop-box"><label>Max RAM Allocation</label><input type="text" id="setRam" value="2048M"></div>
         <div class="prop-box"><label>Server Port</label><input type="number" id="setPort" value="25565"></div>
@@ -613,13 +716,14 @@ cat << 'EOF_HTML' > /data/panel/index.html
 </div>
 
 <script>
-let curDir = "", editingFile = "";
+let curDir = "", editingFile = "", loadedInitial = false;
 function showTab(name, btn) {
   document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
   document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
   document.getElementById("tab-" + name).classList.add("active");
   btn.classList.add("active");
   if (name === "files") loadFiles(curDir);
+  if (name === "versions") loadPaperVersions();
   if (name === "properties") loadProperties();
   if (name === "backups") loadBackups();
 }
@@ -631,10 +735,20 @@ async function pollStatus() {
     sb.textContent = r.status; sb.className = "badge " + r.status;
     document.getElementById("playerBadge").textContent = `👥 ${r.players.length} Online`;
     document.getElementById("verBadge").textContent = `MC: ${r.config.mcVersion}`;
-    document.getElementById("setRam").value = r.config.ram;
+    if (!loadedInitial) {
+      document.getElementById("setRam").value = r.config.ram || "2048M";
+      document.getElementById("playitKeyInput").value = r.config.playitKey || "";
+      document.getElementById("minekubeCmdInput").value = r.config.minekubeCmd || "";
+      loadedInitial = true;
+    }
     const box = document.getElementById("consoleBox");
     box.innerHTML = r.logs.map(l => `<div>${l.replace(/</g,"&lt;")}</div>`).join("");
     box.scrollTop = box.scrollHeight;
+    const tbox = document.getElementById("tunnelBox");
+    if (tbox && r.tunnelLogs) {
+      tbox.innerHTML = r.tunnelLogs.map(l => `<div>${l.replace(/</g,"&lt;")}</div>`).join("");
+      tbox.scrollTop = tbox.scrollHeight;
+    }
   } catch (e) {}
 }
 setInterval(pollStatus, 2000); pollStatus();
@@ -653,6 +767,29 @@ function runInputCmd() {
 function quickOp() {
   const p = prompt("Enter Player Username to give OP:");
   if (p) sendCmd("op " + p);
+}
+
+// LIVE PAPER VERSIONS
+async function loadPaperVersions() {
+  const sel = document.getElementById("mcVerSelect");
+  try {
+    const r = await (await fetch("/api/versions/list")).json();
+    if (r.versions && r.versions.length) {
+      sel.innerHTML = r.versions.map(v => `<option value="${v}">Paper ${v}</option>`).join("");
+    }
+  } catch (e) { sel.innerHTML = "<option>Failed to load versions</option>"; }
+}
+
+// TUNNELS
+async function controlPlayit(action) {
+  const secretKey = document.getElementById("playitKeyInput").value;
+  const r = await (await fetch("/api/tunnel/playit", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ action, secretKey }) })).json();
+  if (r.error) alert(r.error);
+}
+async function controlMinekube(action) {
+  const customCmd = document.getElementById("minekubeCmdInput").value;
+  const r = await (await fetch("/api/tunnel/minekube", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ action, customCmd }) })).json();
+  if (r.error) alert(r.error);
 }
 
 async function loadFiles(p) {
@@ -846,6 +983,4 @@ async function saveSettings() {
 </html>
 EOF_HTML
 
-echo "=========================================="
-echo " ✅ MinxPanel Pro Installation Complete!  "
-echo "=========================================="
+echo "✅ MinxPanel Pro Updated with Live PaperMC API, Playit.gg & MineKube!"
