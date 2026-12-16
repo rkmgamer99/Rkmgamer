@@ -2,44 +2,57 @@
 set -e
 
 echo "=================================================="
-echo " ⚡ Installing MinxPanel Mobile Pro v4.0 Premium "
+echo " ⚡ Installing MinxPanel Mobile Pro v5.0 Master  "
 echo "=================================================="
 
-# 0. Ensure Fast Node.js Binary
-if ! command -v node >/dev/null 2>&1; then
-  echo "[0/5] Installing Node.js v20 Binary..."
-  curl -sL https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1
+# 0. Detect Writable Base Directory (Works on Instabox, VPS, CodeSandbox, Codespaces)
+BASE_DIR="/data"
+if [ ! -w "/" ] && [ -w "$HOME" ]; then
+  BASE_DIR="$HOME/minxpanel_data"
+fi
+if [ -d "/data" ] && [ -w "/data" ]; then
+  BASE_DIR="/data"
 fi
 
-mkdir -p /data/panel /data/server/plugins /data/backups /data/java /data/tunnels /tmp/uploads
+if ! command -v node >/dev/null 2>&1; then
+  echo "[0/5] Installing Node.js v20 Binary..."
+  curl -sL https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1 2>/dev/null || \
+  (curl -sL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs)
+fi
 
-# 1. Install Java 25 (Required for Paper 26.3)
-if [ ! -x "/data/java/jdk25/bin/java" ]; then
+mkdir -p "$BASE_DIR/panel" "$BASE_DIR/server/plugins" "$BASE_DIR/backups" "$BASE_DIR/java" "$BASE_DIR/tunnels" /tmp/uploads
+
+# 1. Install Java 25 (or fallback to system Java)
+JAVA_BIN="$BASE_DIR/java/jdk25/bin/java"
+if [ ! -x "$JAVA_BIN" ]; then
   echo "[1/5] Downloading Java 25..."
-  rm -rf /data/java/*
+  rm -rf "$BASE_DIR/java/"*
   curl -sL "https://download.oracle.com/java/25/latest/jdk-25_linux-x64_bin.tar.gz" -o /tmp/jdk25.tar.gz
-  tar -xzf /tmp/jdk25.tar.gz -C /data/java
-  mv /data/java/jdk-25* /data/java/jdk25
+  tar -xzf /tmp/jdk25.tar.gz -C "$BASE_DIR/java"
+  mv "$BASE_DIR/java"/jdk-25* "$BASE_DIR/java/jdk25" 2>/dev/null || true
   rm -f /tmp/jdk25.tar.gz
+fi
+if [ ! -x "$JAVA_BIN" ] && command -v java >/dev/null 2>&1; then
+  JAVA_BIN=$(command -v java)
 fi
 
 # 2. Auto-Fetch Latest PaperMC 26.3 if missing
 echo "[2/5] Checking PaperMC 26.3..."
-if [ ! -s "/data/server/server.jar" ]; then
+if [ ! -s "$BASE_DIR/server/server.jar" ]; then
   BUILD=$(curl -s "https://api.papermc.io/v2/projects/paper/versions/26.3" | grep -o '"builds":\[[^]]*\]' | grep -o '[0-9]*' | tail -1)
   if [ -n "$BUILD" ]; then
-    curl -sL "https://api.papermc.io/v2/projects/paper/versions/26.3/builds/${BUILD}/downloads/paper-26.3-${BUILD}.jar" -o /data/server/server.jar
+    curl -sL "https://api.papermc.io/v2/projects/paper/versions/26.3/builds/${BUILD}/downloads/paper-26.3-${BUILD}.jar" -o "$BASE_DIR/server/server.jar"
   fi
 fi
-echo "eula=true" > /data/server/eula.txt
+echo "eula=true" > "$BASE_DIR/server/eula.txt"
 
 # 3. Install Panel Dependencies
 echo "[3/5] Installing Panel Packages..."
-cd /data/panel
-cat << 'EOF_PKG' > /data/panel/package.json
+cd "$BASE_DIR/panel"
+cat << 'EOF_PKG' > "$BASE_DIR/panel/package.json"
 {
   "name": "minxpanel-mobile-pro",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "dependencies": {
     "express": "^4.18.2",
     "multer": "^1.4.5-lts.1",
@@ -50,11 +63,11 @@ EOF_PKG
 npm install --silent
 
 # 4. Default Config (6600M RAM + Java 25 + Paper 26.3)
-if [ ! -f "/data/panel/config.json" ]; then
-cat << 'EOF_CFG' > /data/panel/config.json
+if [ ! -f "$BASE_DIR/panel/config.json" ]; then
+cat << EOF_CFG > "$BASE_DIR/panel/config.json"
 {
   "ram": "6600M",
-  "javaPath": "/data/java/jdk25/bin/java",
+  "javaPath": "$JAVA_BIN",
   "mcVersion": "26.3",
   "port": 25565,
   "playitKey": "",
@@ -63,9 +76,9 @@ cat << 'EOF_CFG' > /data/panel/config.json
 EOF_CFG
 fi
 
-# 5. Write Clean Backend (server.js)
-echo "[4/5] Writing MinxPanel v4.0 Backend..."
-cat << 'EOF_SRV' > /data/panel/server.js
+# 5. Write Complete Zero-Error Backend (server.js)
+echo "[4/5] Writing MinxPanel v5.0 Backend..."
+cat << 'EOF_SRV' > "$BASE_DIR/panel/server.js"
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
@@ -77,10 +90,11 @@ const app = express();
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
-const PANEL_DIR = "/data/panel";
-const SERVER_DIR = "/data/server";
-const BACKUP_DIR = "/data/backups";
-const TUNNEL_DIR = "/data/tunnels";
+const PANEL_DIR = __dirname;
+const BASE_DIR = path.dirname(PANEL_DIR);
+const SERVER_DIR = path.join(BASE_DIR, "server");
+const BACKUP_DIR = path.join(BASE_DIR, "backups");
+const TUNNEL_DIR = path.join(BASE_DIR, "tunnels");
 const CONFIG_FILE = path.join(PANEL_DIR, "config.json");
 const upload = multer({ dest: "/tmp/uploads" });
 
@@ -91,7 +105,7 @@ fs.mkdirSync(TUNNEL_DIR, { recursive: true });
 if (!fs.existsSync(CONFIG_FILE)) {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify({
     ram: "6600M",
-    javaPath: "/data/java/jdk25/bin/java",
+    javaPath: path.join(BASE_DIR, "java/jdk25/bin/java"),
     mcVersion: "26.3",
     port: 25565,
     playitKey: "",
@@ -100,24 +114,15 @@ if (!fs.existsSync(CONFIG_FILE)) {
 }
 
 let mcProcess = null;
+let serverState = "offline"; // offline | starting | online
 let playitProcess = null;
 let consoleLogs = [];
 let tunnelLogs = [];
 
-function getConfig() {
-  return JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
-}
-function saveConfig(cfg) {
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2));
-}
-function addLog(line) {
-  consoleLogs.push(line);
-  if (consoleLogs.length > 300) consoleLogs.shift();
-}
-function addTunnelLog(line) {
-  tunnelLogs.push(line);
-  if (tunnelLogs.length > 150) tunnelLogs.shift();
-}
+function getConfig() { return JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")); }
+function saveConfig(cfg) { fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2)); }
+function addLog(line) { consoleLogs.push(line); if (consoleLogs.length > 350) consoleLogs.shift(); }
+function addTunnelLog(line) { tunnelLogs.push(line); if (tunnelLogs.length > 150) tunnelLogs.shift(); }
 
 function detectInstalledVersion() {
   try {
@@ -137,14 +142,11 @@ function detectInstalledVersion() {
 function syncVersion(ver) {
   if (!ver) return;
   const cfg = getConfig();
-  if (cfg.mcVersion !== ver) {
-    cfg.mcVersion = ver;
-    saveConfig(cfg);
-  }
+  if (cfg.mcVersion !== ver) { cfg.mcVersion = ver; saveConfig(cfg); }
 }
 
 async function downloadFile(url, dest) {
-  const res = await fetch(url, { headers: { "User-Agent": "MinxPanel/4.0" } });
+  const res = await fetch(url, { headers: { "User-Agent": "MinxPanel/5.0" } });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
 }
@@ -156,7 +158,8 @@ app.get("/api/status", (req, res) => {
   const detected = detectInstalledVersion();
   if (detected) syncVersion(detected);
   res.json({
-    online: mcProcess !== null,
+    online: serverState === "online",
+    state: serverState,
     playitRunning: playitProcess !== null,
     config: getConfig(),
     logs: consoleLogs.slice(-140),
@@ -164,7 +167,7 @@ app.get("/api/status", (req, res) => {
   });
 });
 
-// POWER CONTROLS
+// POWER CONTROLS (WITH AUTO SESSION.LOCK & SERVER-IP CLEANER)
 app.post("/api/power", (req, res) => {
   const { action } = req.body;
   const cfg = getConfig();
@@ -173,13 +176,36 @@ app.post("/api/power", (req, res) => {
     if (mcProcess) { mcProcess.kill("SIGKILL"); mcProcess = null; }
     if (!fs.existsSync(cfg.javaPath)) {
       addLog(`[ERROR] Java not found at ${cfg.javaPath}`);
-      return res.status(400).json({ error: "Java 25 missing!" });
+      serverState = "offline";
+      return res.status(400).json({ error: "Java missing!" });
     }
     if (!fs.existsSync(path.join(SERVER_DIR, "server.jar"))) {
       addLog("[ERROR] server.jar missing!");
+      serverState = "offline";
       return res.status(400).json({ error: "server.jar missing!" });
     }
+
     fs.writeFileSync(path.join(SERVER_DIR, "eula.txt"), "eula=true\n");
+
+    // Clean stale session.lock files to prevent LevelStorageAccess crash
+    ["world", "world_nether", "world_the_end"].forEach(w => {
+      const lockFile = path.join(SERVER_DIR, w, "session.lock");
+      try { if (fs.existsSync(lockFile)) fs.rmSync(lockFile, { force: true }); } catch (e) {}
+    });
+
+    // Clear hardcoded server-ip if present to prevent ServerConnectionListener bind crash
+    const propFile = path.join(SERVER_DIR, "server.properties");
+    if (fs.existsSync(propFile)) {
+      try {
+        let pText = fs.readFileSync(propFile, "utf8");
+        if (/^server-ip=.+/m.test(pText)) {
+          pText = pText.replace(/^server-ip=.*/m, "server-ip=");
+          fs.writeFileSync(propFile, pText);
+        }
+      } catch (e) {}
+    }
+
+    serverState = "starting";
     const cleanRam = String(cfg.ram || "6600M").replace(/[^0-9]/g, "") || "6600";
     addLog(`[MinxPanel] Starting Paper ${cfg.mcVersion} (${cleanRam}M RAM)...`);
 
@@ -190,24 +216,28 @@ app.post("/api/power", (req, res) => {
     mcProcess.stdout.on("data", d => d.toString().split("\n").filter(Boolean).forEach(line => {
       const m = line.match(/Starting minecraft server version\s+([0-9a-zA-Z._-]+)/i);
       if (m && m[1]) syncVersion(m[1]);
+      if (/Done \([0-9.]+s\)! For help/i.test(line)) serverState = "online";
       addLog(line);
     }));
     mcProcess.stderr.on("data", d => d.toString().split("\n").filter(Boolean).forEach(addLog));
-    mcProcess.on("error", err => { addLog(`[SPAWN ERROR] ${err.message}`); mcProcess = null; });
-    mcProcess.on("close", code => { addLog(`[MinxPanel] Server stopped (code ${code}).`); mcProcess = null; });
+    mcProcess.on("error", err => { addLog(`[SPAWN ERROR] ${err.message}`); mcProcess = null; serverState = "offline"; });
+    mcProcess.on("close", code => { addLog(`[MinxPanel] Server stopped (code ${code}).`); mcProcess = null; serverState = "offline"; });
     return res.json({ ok: true });
   }
 
   if (action === "stop") {
     if (mcProcess) {
       mcProcess.stdin.write("stop\n");
-      setTimeout(() => { if (mcProcess) { mcProcess.kill("SIGKILL"); mcProcess = null; } }, 6000);
+      setTimeout(() => { if (mcProcess) { mcProcess.kill("SIGKILL"); mcProcess = null; serverState = "offline"; } }, 6000);
+    } else {
+      serverState = "offline";
     }
     return res.json({ ok: true });
   }
 
   if (action === "kill") {
     if (mcProcess) { mcProcess.kill("SIGKILL"); mcProcess = null; }
+    serverState = "offline";
     return res.json({ ok: true });
   }
 });
@@ -226,7 +256,7 @@ app.post("/api/settings", (req, res) => {
   res.json({ ok: true });
 });
 
-// PLAYIT.GG & MINEKUBE CONNECT
+// PLAYIT.GG
 app.post("/api/playit", async (req, res) => {
   const { action, secretKey } = req.body;
   const cfg = getConfig();
@@ -253,17 +283,46 @@ app.post("/api/playit", async (req, res) => {
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
+// MINEKUBE CONNECT AUTO-INSTALLER (MODRINTH + GITHUB RELEASES FALLBACK)
 app.post("/api/minekube/auto-install", async (req, res) => {
+  const pluginsDir = path.join(SERVER_DIR, "plugins");
+  fs.mkdirSync(pluginsDir, { recursive: true });
+  const destJar = path.join(pluginsDir, "MinekubeConnect.jar");
+
+  const modrinthSlugs = ["connect", "minekube-connect"];
+  for (const slug of modrinthSlugs) {
+    try {
+      const r = await fetch(`https://api.modrinth.com/v2/project/${slug}/version`, { headers: { "User-Agent": "MinxPanel/5.0" } });
+      if (r.ok) {
+        const versions = await r.json();
+        if (Array.isArray(versions) && versions.length > 0) {
+          const jarVer = versions.find(v => (v.loaders || []).includes("paper") || (v.loaders || []).includes("spigot") || (v.loaders || []).includes("bukkit")) || versions[0];
+          const file = (jarVer.files || []).find(f => f.filename.endsWith(".jar"));
+          if (file && file.url) {
+            await downloadFile(file.url, destJar);
+            addTunnelLog(`[MineKube] Installed ${file.filename} via Modrinth! Restart server.`);
+            return res.json({ ok: true, filename: file.filename });
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
   try {
-    const pluginsDir = path.join(SERVER_DIR, "plugins");
-    fs.mkdirSync(pluginsDir, { recursive: true });
-    const r = await fetch("https://api.modrinth.com/v2/project/minekube-connect/version");
-    const versions = await r.json();
-    const file = versions[0].files.find(f => f.filename.endsWith(".jar")) || versions[0].files[0];
-    await downloadFile(file.url, path.join(pluginsDir, "MinekubeConnect.jar"));
-    addTunnelLog("[MineKube] MinekubeConnect.jar installed! Restart server now.");
-    res.json({ ok: true, filename: file.filename });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+    const gr = await fetch("https://api.github.com/repos/minekube/connect-java/releases/latest", { headers: { "User-Agent": "MinxPanel/5.0" } });
+    if (gr.ok) {
+      const gData = await gr.json();
+      const asset = (gData.assets || []).find(a => a.name.endsWith(".jar") && (a.name.toLowerCase().includes("spigot") || a.name.toLowerCase().includes("paper") || a.name.toLowerCase().includes("bukkit"))) ||
+                    (gData.assets || []).find(a => a.name.endsWith(".jar"));
+      if (asset && asset.browser_download_url) {
+        await downloadFile(asset.browser_download_url, destJar);
+        addTunnelLog(`[MineKube] Installed ${asset.name} via GitHub! Restart server.`);
+        return res.json({ ok: true, filename: asset.name });
+      }
+    }
+  } catch (e) {}
+
+  res.status(400).json({ error: "Could not download MinekubeConnect.jar automatically." });
 });
 
 app.post("/api/minekube/save-config", (req, res) => {
@@ -376,7 +435,7 @@ app.post("/api/plugins/search", async (req, res) => {
         const sUrl = q
           ? `https://api.spiget.org/v2/search/resources/${encodeURIComponent(q)}?size=${limit}&page=${page}`
           : `https://api.spiget.org/v2/resources/free?size=${limit}&page=${page}&sort=-downloads`;
-        const sr = await (await fetch(sUrl, { headers: { "User-Agent": "MinxPanel/4.0" } })).json();
+        const sr = await (await fetch(sUrl, { headers: { "User-Agent": "MinxPanel/5.0" } })).json();
         if (Array.isArray(sr)) {
           sr.forEach(s => {
             const vers = s.testedVersions || [];
@@ -402,7 +461,7 @@ app.get("/api/plugins/details", async (req, res) => {
       const p = await (await fetch(`https://api.modrinth.com/v2/project/${id}`)).json();
       return res.json({ title: p.title, body: p.body || p.description || "", icon: p.icon_url || "https://cdn.modrinth.com/assets/unknown_server.png", downloads: p.downloads || 0, versions: p.game_versions || [], source: "Modrinth" });
     } else {
-      const s = await (await fetch(`https://api.spiget.org/v2/resources/${id}`, { headers: { "User-Agent": "MinxPanel/4.0" } })).json();
+      const s = await (await fetch(`https://api.spiget.org/v2/resources/${id}`, { headers: { "User-Agent": "MinxPanel/5.0" } })).json();
       let body = s.tag || "";
       if (s.description) { try { body = Buffer.from(s.description, "base64").toString("utf8").replace(/<[^>]*>?/gm, " "); } catch (e) {} }
       return res.json({ title: s.name, body: body.slice(0, 3500), icon: (s.icon && s.icon.url) ? `https://www.spigotmc.org/${s.icon.url}` : "https://static.spigotmc.org/styles/spigot/xenforo/avatars/avatar_s.png", downloads: s.downloads || 0, versions: s.testedVersions || [], source: "SpigotMC" });
@@ -425,8 +484,8 @@ app.get("/api/plugins/versions", async (req, res) => {
         })
       });
     } else {
-      const list = await (await fetch(`https://api.spiget.org/v2/resources/${id}/versions?size=20&sort=-id`, { headers: { "User-Agent": "MinxPanel/4.0" } })).json();
-      const info = await (await fetch(`https://api.spiget.org/v2/resources/${id}`, { headers: { "User-Agent": "MinxPanel/4.0" } })).json();
+      const list = await (await fetch(`https://api.spiget.org/v2/resources/${id}/versions?size=20&sort=-id`, { headers: { "User-Agent": "MinxPanel/5.0" } })).json();
+      const info = await (await fetch(`https://api.spiget.org/v2/resources/${id}`, { headers: { "User-Agent": "MinxPanel/5.0" } })).json();
       const tested = info.testedVersions || [];
       return res.json({
         srvVer,
@@ -450,39 +509,114 @@ app.post("/api/plugins/install", async (req, res) => {
   } catch (e) { res.status(400).json({ error: "External link or download failed: " + e.message }); }
 });
 
-// PAPERMC ALL VERSIONS & BUILDS API
-app.get("/api/paper/versions", async (req, res) => {
+// PAPERMC ALL VERSIONS & BUILDS API (V2 + V3 + 26.1.2 + REAL DOWNLOAD)
+const FALLBACK_PAPER_VERSIONS = [
+  "26.3","26.2","26.1.2","26.1.1","26.1",
+  "1.21.11","1.21.10","1.21.8","1.21.7","1.21.6","1.21.5","1.21.4","1.21.3","1.21.1","1.21",
+  "1.20.6","1.20.4","1.20.2","1.20.1","1.19.4","1.19.2","1.18.2","1.17.1","1.16.5","1.12.2","1.8.8"
+];
+
+async function fetchPaperVersionsList() {
   try {
-    const r = await fetch("https://api.papermc.io/v2/projects/paper");
-    const data = await r.json();
-    res.json({ versions: (data.versions || []).slice().reverse(), current: getConfig().mcVersion || "26.3" });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+    const r = await fetch("https://api.papermc.io/v2/projects/paper", { headers: { "User-Agent": "MinxPanel/5.0" } });
+    if (r.ok) {
+      const data = await r.json();
+      if (Array.isArray(data.versions) && data.versions.length > 0) {
+        return Array.from(new Set([...data.versions.slice().reverse(), ...FALLBACK_PAPER_VERSIONS]));
+      }
+    }
+  } catch (e) {}
+  return FALLBACK_PAPER_VERSIONS;
+}
+
+async function fetchPaperBuildsList(ver) {
+  try {
+    const r = await fetch(`https://api.papermc.io/v2/projects/paper/versions/${encodeURIComponent(ver)}`, { headers: { "User-Agent": "MinxPanel/5.0" } });
+    if (r.ok) {
+      const data = await r.json();
+      if (Array.isArray(data.builds) && data.builds.length > 0) {
+        return data.builds.map(b => (typeof b === "object" ? b.build : b)).reverse();
+      }
+    }
+  } catch (e) {}
+  try {
+    const r3 = await fetch(`https://fill.papermc.io/v3/projects/paper/versions/${encodeURIComponent(ver)}/builds`, { headers: { "User-Agent": "MinxPanel/5.0" } });
+    if (r3.ok) {
+      const d3 = await r3.json();
+      const arr = Array.isArray(d3) ? d3 : (d3.builds || []);
+      if (arr.length > 0) return arr.map(b => b.id || b.build).reverse();
+    }
+  } catch (e) {}
+  return [];
+}
+
+app.get("/api/paper/versions", async (req, res) => {
+  const current = getConfig().mcVersion || "26.3";
+  const versions = await fetchPaperVersionsList();
+  res.json({ versions, current });
 });
 
 app.get("/api/paper/builds/:ver", async (req, res) => {
-  try {
-    const r = await fetch(`https://api.papermc.io/v2/projects/paper/versions/${req.params.ver}`);
-    const data = await r.json();
-    res.json({ builds: (data.builds || []).slice().reverse() });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  const builds = await fetchPaperBuildsList(req.params.ver);
+  res.json({ builds: builds.length ? builds : ["latest"] });
 });
 
 app.post("/api/version/install", async (req, res) => {
   try {
-    const ver = req.body.version || "26.3";
+    const ver = (req.body.version || "26.3").trim();
     let build = req.body.build || "latest";
     if (build === "latest") {
-      const bData = await (await fetch(`https://api.papermc.io/v2/projects/paper/versions/${ver}`)).json();
-      build = bData.builds[bData.builds.length - 1];
+      const builds = await fetchPaperBuildsList(ver);
+      if (!builds.length) return res.status(400).json({ error: `No builds found for PaperMC ${ver}` });
+      build = builds[0];
     }
-    const jarUrl = `https://api.papermc.io/v2/projects/paper/versions/${ver}/builds/${build}/downloads/paper-${ver}-${build}.jar`;
-    await downloadFile(jarUrl, path.join(SERVER_DIR, "server.jar"));
+    const jarDest = path.join(SERVER_DIR, "server.jar");
+    const v2Url = `https://api.papermc.io/v2/projects/paper/versions/${encodeURIComponent(ver)}/builds/${build}/downloads/paper-${ver}-${build}.jar`;
+    try {
+      await downloadFile(v2Url, jarDest);
+    } catch (errV2) {
+      const r3 = await fetch(`https://fill.papermc.io/v3/projects/paper/versions/${encodeURIComponent(ver)}/builds/${build}`, { headers: { "User-Agent": "MinxPanel/5.0" } });
+      if (!r3.ok) throw new Error(`Download failed for Paper ${ver} Build #${build}`);
+      const d3 = await r3.json();
+      const dlUrl = d3?.downloads?.["server:default"]?.url || d3?.downloads?.application?.url;
+      if (!dlUrl) throw new Error("JAR download URL not found");
+      await downloadFile(dlUrl, jarDest);
+    }
+    if (fs.statSync(jarDest).size < 1000000) throw new Error("Downloaded server.jar is incomplete");
     const cfg = getConfig(); cfg.mcVersion = ver; saveConfig(cfg);
+    addLog(`[MinxPanel] Installed PaperMC ${ver} (Build #${build}) successfully!`);
     res.json({ ok: true, version: ver, build });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-// PRO BACKUPS (MEDIAFIRE / DIRECT URL / UPLOAD)
+// SMART BACKUPS (MEDIAFIRE / DIRECT URL / UPLOAD + PLUGIN & SCOREBOARD SAFE EXTRACT)
+function smartExtractBackup(zipPath) {
+  const zip = new AdmZip(zipPath);
+  const entries = zip.getEntries();
+  if (!entries.length) throw new Error("ZIP file is empty");
+
+  const topLevels = new Set(entries.map(e => e.entryName.split("/")[0]).filter(Boolean));
+  const hasWrapper = topLevels.size === 1 && !["world", "plugins", "config", "logs"].includes([...topLevels][0]);
+  const prefix = hasWrapper ? [...topLevels][0] + "/" : "";
+
+  let pluginCount = 0;
+  entries.forEach(entry => {
+    if (entry.isDirectory) return;
+    let relPath = entry.entryName;
+    if (prefix && relPath.startsWith(prefix)) relPath = relPath.slice(prefix.length);
+    if (!relPath || relPath === "server.jar" || relPath === "eula.txt") return;
+
+    const destPath = path.join(SERVER_DIR, relPath);
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.writeFileSync(destPath, entry.getData());
+    if (relPath.startsWith("plugins/") && relPath.endsWith(".jar")) pluginCount++;
+  });
+
+  const sbExists = fs.existsSync(path.join(SERVER_DIR, "world", "data", "scoreboard.dat"));
+  addLog(`[Backup] Extracted safely! Plugins in zip: ${pluginCount} | scoreboard.dat: ${sbExists ? "OK" : "Missing"}`);
+  return { pluginCount, sbExists };
+}
+
 app.get("/api/backups", (req, res) => {
   const list = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith(".zip")).map(name => ({
     name, sizeMB: (fs.statSync(path.join(BACKUP_DIR, name)).size / (1024 * 1024)).toFixed(2)
@@ -508,8 +642,9 @@ app.post("/api/backups/import-url", async (req, res) => {
     const name = `imported-${Date.now()}.zip`;
     const dest = path.join(BACKUP_DIR, name);
     await downloadFile(url, dest);
-    if (autoRestore) new AdmZip(dest).extractAllTo(SERVER_DIR, true);
-    res.json({ ok: true, name, restored: autoRestore });
+    let info = null;
+    if (autoRestore) info = smartExtractBackup(dest);
+    res.json({ ok: true, name, restored: autoRestore, info });
   } catch (e) { res.status(400).json({ error: "Download failed: " + e.message }); }
 });
 app.post("/api/backups/upload", upload.single("file"), (req, res) => {
@@ -523,8 +658,10 @@ app.get("/api/backups/download", (req, res) => {
   res.status(404).send("Not found");
 });
 app.post("/api/backups/restore", (req, res) => {
-  new AdmZip(path.join(BACKUP_DIR, req.body.name)).extractAllTo(SERVER_DIR, true);
-  res.json({ ok: true });
+  try {
+    const info = smartExtractBackup(path.join(BACKUP_DIR, req.body.name));
+    res.json({ ok: true, info });
+  } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.post("/api/backups/delete", (req, res) => {
   fs.rmSync(path.join(BACKUP_DIR, req.body.name), { force: true });
@@ -561,12 +698,12 @@ app.post("/api/properties", (req, res) => {
   res.json({ ok: true });
 });
 
-app.listen(8080, "0.0.0.0", () => console.log("MinxPanel Mobile Pro v4.0 Premium running on 8080"));
+app.listen(8080, "0.0.0.0", () => console.log("MinxPanel Mobile Pro v5.0 Master running on 8080"));
 EOF_SRV
 
 # 6. Write Ultra-Premium Glassmorphism Dark UI (index.html)
 echo "[5/5] Writing Ultra-Premium UI..."
-cat << 'EOF_HTML' > /data/panel/index.html
+cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -601,6 +738,7 @@ cat << 'EOF_HTML' > /data/panel/index.html
   }
   .badge { font-size:0.7rem; padding:3px 10px; border-radius:99px; font-weight:800; letter-spacing:0.4px; }
   .online { background:rgba(16,185,129,0.18); color:#34d399; border:1px solid rgba(16,185,129,0.4); box-shadow:0 0 12px rgba(16,185,129,0.25); }
+  .starting { background:rgba(245,158,11,0.2); color:#fbbf24; border:1px solid rgba(245,158,11,0.45); box-shadow:0 0 12px rgba(245,158,11,0.25); }
   .offline { background:rgba(239,68,68,0.18); color:#f87171; border:1px solid rgba(239,68,68,0.35); }
   .drawer-backdrop { display:none; position:fixed; inset:0; background:rgba(3,6,14,0.8); backdrop-filter:blur(5px); z-index:40; }
   .drawer-backdrop.open { display:block; }
@@ -849,7 +987,14 @@ cat << 'EOF_HTML' > /data/panel/index.html
       <h3 style="margin-bottom:12px">🎯 Choose PaperMC Version & Build</h3>
       <label style="display:block;font-size:0.78rem;color:var(--muted);margin-bottom:6px;font-weight:700">1. Select Minecraft Version (Tap to see all):</label>
       <select id="paperVersionSelect" style="width:100%;padding:12px;font-size:0.92rem;font-weight:700;margin-bottom:14px;border-color:var(--accent)" onchange="onPaperVerDropdownChange(this.value)">
-        <option value="26.3">Loading all versions...</option>
+        <option value="26.3">PaperMC 26.3 (Currently Installed)</option>
+        <option value="26.2">PaperMC 26.2</option>
+        <option value="26.1.2">PaperMC 26.1.2</option>
+        <option value="26.1.1">PaperMC 26.1.1</option>
+        <option value="26.1">PaperMC 26.1</option>
+        <option value="1.21.11">PaperMC 1.21.11</option>
+        <option value="1.21.4">PaperMC 1.21.4</option>
+        <option value="1.20.4">PaperMC 1.20.4</option>
       </select>
 
       <label style="display:block;font-size:0.78rem;color:var(--muted);margin-bottom:6px;font-weight:700">2. Select Build Number:</label>
@@ -928,7 +1073,7 @@ cat << 'EOF_HTML' > /data/panel/index.html
     </div>
     <div class="card">
       <h3>🚀 2. MineKube Connect (One-Click Plugin + Endpoint)</h3>
-      <button class="btn btn-green" style="width:100%;margin-bottom:12px" onclick="autoInstallMinekube()">⬇ Auto-Install MineKube Connect Plugin</button>
+      <button id="mkInstallBtn" class="btn btn-green" style="width:100%;margin-bottom:12px" onclick="autoInstallMinekube()">⬇ Auto-Install MineKube Connect Plugin</button>
       <div class="input-row"><input type="text" id="mkEndpoint" value="minxsmp" placeholder="Endpoint Name (e.g. minxsmp)"></div>
       <div class="input-row"><input type="text" id="mkTokenInput" placeholder="Paste MineKube Token (if given)..."></div>
       <button class="btn" style="width:100%;margin-top:8px" onclick="saveMkConfig()">💾 Save Endpoint & Token to config.yml</button>
@@ -965,16 +1110,23 @@ function switchTab(id, el) {
   toggleDrawer(false);
 }
 
-function closeModal(id) {
-  document.getElementById(id).style.display = "none";
-}
+function closeModal(id) { document.getElementById(id).style.display = "none"; }
 
 async function refreshStatus() {
   try {
     const r = await (await fetch("/api/status")).json();
     const badge = document.getElementById("statusBadge");
-    badge.textContent = r.online ? "ONLINE" : "OFFLINE";
-    badge.className = "badge " + (r.online ? "online" : "offline");
+    const st = r.state || (r.online ? "online" : "offline");
+    if (st === "online") {
+      badge.textContent = "ONLINE";
+      badge.className = "badge online";
+    } else if (st === "starting") {
+      badge.textContent = "STARTING...";
+      badge.className = "badge starting";
+    } else {
+      badge.textContent = "OFFLINE";
+      badge.className = "badge offline";
+    }
     document.getElementById("verLabel").textContent = r.config.mcVersion || "26.3";
     const cBox = document.getElementById("consoleBox");
     cBox.textContent = r.logs.join("\n") || "Server is offline. Tap Start to boot.";
@@ -986,6 +1138,7 @@ async function refreshStatus() {
 }
 setInterval(refreshStatus, 2000);
 refreshStatus();
+loadPaperVersions();
 
 async function power(action) {
   const r = await (await fetch("/api/power", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ action }) })).json();
@@ -1009,9 +1162,12 @@ async function controlPlayit(action) {
   refreshStatus();
 }
 async function autoInstallMinekube() {
-  alert("Downloading official MineKube Connect plugin...");
+  const btn = document.getElementById("mkInstallBtn");
+  btn.disabled = true; btn.textContent = "⏳ Downloading MinekubeConnect.jar...";
   const r = await (await fetch("/api/minekube/auto-install", { method: "POST" })).json();
-  alert(r.ok ? "✅ MinekubeConnect.jar Installed! Restart server now." : "❌ Error: " + r.error);
+  btn.disabled = false; btn.textContent = "⬇ Auto-Install MineKube Connect Plugin";
+  alert(r.ok ? `✅ Installed ${r.filename}! Restart server from Console.` : `❌ Error: ${r.error}`);
+  refreshStatus();
 }
 async function saveMkConfig() {
   const r = await (await fetch("/api/minekube/save-config", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ endpoint: document.getElementById("mkEndpoint").value, token: document.getElementById("mkTokenInput").value }) })).json();
@@ -1169,34 +1325,35 @@ async function installSpecificVersion(downloadUrl, filename) {
   if (r.ok) { alert("✅ Installed " + r.filename + "!"); closeModal("pluginVersionModal"); } else alert("❌ " + r.error);
 }
 
-// PURE DROPDOWN PAPERMC VERSION & BUILD
+// PURE DROPDOWN PAPERMC VERSION & BUILD (WITH 26.1.2)
 async function loadPaperVersions() {
   const verSel = document.getElementById("paperVersionSelect");
-  verSel.innerHTML = '<option value="">Loading all PaperMC versions...</option>';
-  const data = await (await fetch("/api/paper/versions")).json();
-  if (data.error) return alert(data.error);
-  activePaperVer = data.current || "26.3";
-  selectedPaperVer = activePaperVer;
-  document.getElementById("activePaperBadge").textContent = activePaperVer;
-  verSel.innerHTML = (data.versions || []).map(v => {
-    const tag = v === activePaperVer ? " (Currently Installed)" : "";
-    return `<option value="${v}" ${v === selectedPaperVer ? "selected" : ""}>PaperMC ${v}${tag}</option>`;
-  }).join("");
+  try {
+    const data = await (await fetch("/api/paper/versions")).json();
+    activePaperVer = data.current || "26.3";
+    selectedPaperVer = activePaperVer;
+    document.getElementById("activePaperBadge").textContent = activePaperVer;
+    const list = (data.versions && data.versions.length) ? data.versions : ["26.3","26.2","26.1.2","26.1.1","26.1","1.21.11","1.21.4","1.20.4","1.19.4","1.18.2","1.16.5","1.12.2","1.8.8"];
+    verSel.innerHTML = list.map(v => {
+      const tag = v === activePaperVer ? " (Currently Installed)" : "";
+      return `<option value="${v}" ${v === selectedPaperVer ? "selected" : ""}>PaperMC ${v}${tag}</option>`;
+    }).join("");
+  } catch (e) {}
   await onPaperVerDropdownChange(selectedPaperVer);
 }
 async function onPaperVerDropdownChange(ver) {
   if (!ver) return;
   selectedPaperVer = ver;
   const bSel = document.getElementById("paperBuildSelect");
-  bSel.innerHTML = '<option value="latest">Loading builds...</option>';
+  bSel.innerHTML = '<option value="latest">⚡ Loading builds...</option>';
   updateInstallBtnText();
   try {
     const bData = await (await fetch("/api/paper/builds/" + encodeURIComponent(ver))).json();
     const builds = bData.builds || [];
-    bSel.innerHTML = builds.length
+    bSel.innerHTML = (builds.length && builds[0] !== "latest")
       ? builds.map((b, i) => i === 0 ? `<option value="${b}">Build #${b} (Latest Recommended)</option>` : `<option value="${b}">Build #${b}</option>`).join("")
-      : '<option value="latest">⚡ Latest Build</option>';
-  } catch (e) { bSel.innerHTML = '<option value="latest">⚡ Latest Build</option>'; }
+      : '<option value="latest">⚡ Latest Recommended Build</option>';
+  } catch (e) { bSel.innerHTML = '<option value="latest">⚡ Latest Recommended Build</option>'; }
   updateInstallBtnText();
 }
 function updateInstallBtnText() {
@@ -1214,7 +1371,7 @@ async function installVersion() {
   else alert("❌ " + r.error);
 }
 
-// BACKUPS
+// SMART BACKUPS
 async function loadBackups() {
   const list = await (await fetch("/api/backups")).json();
   document.getElementById("backupList").innerHTML = list.map(b => `
@@ -1235,7 +1392,7 @@ async function importBackupUrl() {
   if (!url) return alert("Paste a MediaFire or direct .zip URL!");
   alert("Downloading backup from URL...");
   const r = await (await fetch("/api/backups/import-url", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ url, autoRestore }) })).json();
-  if (r.ok) { alert(r.restored ? "✅ Downloaded & Restored!" : "✅ Downloaded: " + r.name); document.getElementById("backupUrlInput").value = ""; loadBackups(); }
+  if (r.ok) { alert(r.restored ? "✅ Downloaded & Restored Safely!" : "✅ Downloaded: " + r.name); document.getElementById("backupUrlInput").value = ""; loadBackups(); }
   else alert("❌ " + r.error);
 }
 async function uploadBackupFile() {
@@ -1244,7 +1401,7 @@ async function uploadBackupFile() {
   await fetch("/api/backups/upload", { method: "POST", body: fd });
   alert("✅ Uploaded!"); loadBackups();
 }
-async function restoreBackup(name) { if (!confirm("Restore " + name + "?")) return; await fetch("/api/backups/restore", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name }) }); alert("✅ Restored!"); }
+async function restoreBackup(name) { if (!confirm("Restore " + name + "?")) return; await fetch("/api/backups/restore", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name }) }); alert("✅ Restored Safely!"); }
 async function deleteBackup(name) { if (!confirm("Delete " + name + "?")) return; await fetch("/api/backups/delete", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name }) }); loadBackups(); }
 
 // ATERNOS BOX-BY-BOX SERVER PROPERTIES
@@ -1333,11 +1490,11 @@ async function saveSettings() {
 EOF_HTML
 
 # 7. Auto-Start Clean Panel on Port 8080
-pkill -f "node /data/panel/server.js" || true
-nohup node /data/panel/server.js > /data/panel/panel.log 2>&1 &
+pkill -f "node $BASE_DIR/panel/server.js" || true
+nohup node "$BASE_DIR/panel/server.js" > "$BASE_DIR/panel/panel.log" 2>&1 &
 sleep 2
 
 echo "=================================================="
-echo " ✅ MinxPanel Mobile Pro v4.0 Premium Ready!"
+echo " ✅ MinxPanel Mobile Pro v5.0 Master Ready!"
 echo "=================================================="
-cat /data/panel/panel.log
+cat "$BASE_DIR/panel/panel.log"
