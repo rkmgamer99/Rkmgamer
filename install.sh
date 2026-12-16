@@ -2,524 +2,570 @@
 set -e
 
 echo "=================================================="
-echo "  ⚡ Installing MinxPanel Pro (Mobile + Auto 26.3) "
+echo " ⚡ Installing MinxPanel Mobile Pro v4.0 Premium "
 echo "=================================================="
 
-mkdir -p /data/panel /data/server /data/backups /data/java /data/tunnels
-
-# 1. Install Java 25 (Required for MC 26.x+) & Java 21
-cd /data/java
-if [ ! -d "jdk25" ]; then
-  echo "[1/5] Downloading Java 25 (for 26.3)..."
-  curl -sL "https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jdk/hotspot/normal/eclipse" -o jdk25.tar.gz || curl -sL "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse" -o jdk25.tar.gz
-  tar -xzf jdk25.tar.gz
-  mv jdk-* jdk25
-  rm -f jdk25.tar.gz
+# 0. Ensure Fast Node.js Binary
+if ! command -v node >/dev/null 2>&1; then
+  echo "[0/5] Installing Node.js v20 Binary..."
+  curl -sL https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1
 fi
 
-# 2. Auto-Install Latest PaperMC (26.3 / Latest) if server.jar missing
-echo "[2/5] Auto-fetching Latest PaperMC (26.3)..."
-LATEST_VER=$(curl -s https://api.papermc.io/v2/projects/paper | grep -oE '"[0-9]+\.[0-9]+(\.[0-9]+)?"' | tail -1 | tr -d '"')
-[ -z "$LATEST_VER" ] && LATEST_VER="1.21.4"
-LATEST_BUILD=$(curl -s "https://api.papermc.io/v2/projects/paper/versions/${LATEST_VER}/builds" | grep -oE '"build":[0-9]+' | tail -1 | cut -d: -f2)
-JAR_NAME=$(curl -s "https://api.papermc.io/v2/projects/paper/versions/${LATEST_VER}/builds" | grep -oE '"name":"paper-[^"]+\.jar"' | tail -1 | cut -d'"' -f4)
+mkdir -p /data/panel /data/server/plugins /data/backups /data/java /data/tunnels /tmp/uploads
 
-if [ ! -f "/data/server/server.jar" ] && [ -n "$JAR_NAME" ]; then
-  echo "Downloading Paper ${LATEST_VER} (Build ${LATEST_BUILD})..."
-  curl -sL "https://api.papermc.io/v2/projects/paper/versions/${LATEST_VER}/builds/${LATEST_BUILD}/downloads/${JAR_NAME}" -o /data/server/server.jar
-  echo "eula=true" > /data/server/eula.txt
+# 1. Install Java 25 (Required for Paper 26.3)
+if [ ! -x "/data/java/jdk25/bin/java" ]; then
+  echo "[1/5] Downloading Java 25..."
+  rm -rf /data/java/*
+  curl -sL "https://download.oracle.com/java/25/latest/jdk-25_linux-x64_bin.tar.gz" -o /tmp/jdk25.tar.gz
+  tar -xzf /tmp/jdk25.tar.gz -C /data/java
+  mv /data/java/jdk-25* /data/java/jdk25
+  rm -f /tmp/jdk25.tar.gz
 fi
 
-# 3. Install Node.js dependencies
+# 2. Auto-Fetch Latest PaperMC 26.3 if missing
+echo "[2/5] Checking PaperMC 26.3..."
+if [ ! -s "/data/server/server.jar" ]; then
+  BUILD=$(curl -s "https://api.papermc.io/v2/projects/paper/versions/26.3" | grep -o '"builds":\[[^]]*\]' | grep -o '[0-9]*' | tail -1)
+  if [ -n "$BUILD" ]; then
+    curl -sL "https://api.papermc.io/v2/projects/paper/versions/26.3/builds/${BUILD}/downloads/paper-26.3-${BUILD}.jar" -o /data/server/server.jar
+  fi
+fi
+echo "eula=true" > /data/server/eula.txt
+
+# 3. Install Panel Dependencies
 echo "[3/5] Installing Panel Packages..."
 cd /data/panel
-npm init -y >/dev/null 2>&1
-npm install express multer adm-zip >/dev/null 2>&1
+cat << 'EOF_PKG' > /data/panel/package.json
+{
+  "name": "minxpanel-mobile-pro",
+  "version": "4.0.0",
+  "dependencies": {
+    "express": "^4.18.2",
+    "multer": "^1.4.5-lts.1",
+    "adm-zip": "^0.5.10"
+  }
+}
+EOF_PKG
+npm install --silent
 
-# 4. Write Backend (server.js)
-echo "[4/5] Writing MinxPanel Backend..."
-cat << 'EOF_SERVER' > /data/panel/server.js
+# 4. Default Config (6600M RAM + Java 25 + Paper 26.3)
+if [ ! -f "/data/panel/config.json" ]; then
+cat << 'EOF_CFG' > /data/panel/config.json
+{
+  "ram": "6600M",
+  "javaPath": "/data/java/jdk25/bin/java",
+  "mcVersion": "26.3",
+  "port": 25565,
+  "playitKey": "",
+  "minekubeToken": ""
+}
+EOF_CFG
+fi
+
+# 5. Write Clean Backend (server.js)
+echo "[4/5] Writing MinxPanel v4.0 Backend..."
+cat << 'EOF_SRV' > /data/panel/server.js
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
-const { spawn, execSync } = require("child_process");
+const { spawn } = require("child_process");
 const multer = require("multer");
 const AdmZip = require("adm-zip");
-const https = require("https");
-const http = require("http");
 
 const app = express();
 app.use(express.json({ limit: "50mb" }));
+app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
+const PANEL_DIR = "/data/panel";
 const SERVER_DIR = "/data/server";
 const BACKUP_DIR = "/data/backups";
-const JAVA_DIR = "/data/java";
 const TUNNEL_DIR = "/data/tunnels";
-const CONFIG_FILE = "/data/panel/config.json";
+const CONFIG_FILE = path.join(PANEL_DIR, "config.json");
+const upload = multer({ dest: "/tmp/uploads" });
 
-[SERVER_DIR, BACKUP_DIR, JAVA_DIR, TUNNEL_DIR].forEach(d => fs.mkdirSync(d, { recursive: true }));
+fs.mkdirSync(SERVER_DIR, { recursive: true });
+fs.mkdirSync(BACKUP_DIR, { recursive: true });
+fs.mkdirSync(TUNNEL_DIR, { recursive: true });
 
-let config = {
-  ram: "3072M",
-  javaPath: "/data/java/jdk25/bin/java",
-  mcVersion: process.env.INIT_VER || "26.3 (Latest)",
-  port: 25565,
-  playitKey: "",
-  minekubeToken: ""
-};
-if (fs.existsSync(CONFIG_FILE)) {
-  try { config = { ...config, ...JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")) }; } catch (e) {}
+if (!fs.existsSync(CONFIG_FILE)) {
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify({
+    ram: "6600M",
+    javaPath: "/data/java/jdk25/bin/java",
+    mcVersion: "26.3",
+    port: 25565,
+    playitKey: "",
+    minekubeToken: ""
+  }, null, 2));
 }
-const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
-saveConfig();
 
 let mcProcess = null;
 let playitProcess = null;
-let minekubeProcess = null;
-let serverStatus = "OFFLINE";
-let consoleLogs = ["[MinxPanel] Ready! Latest PaperMC & Java 25 pre-installed."];
-let tunnelLogs = ["[Tunnel] Ready to connect Playit.gg or MineKube."];
-let onlinePlayers = [];
+let consoleLogs = [];
+let tunnelLogs = [];
 
-const addLog = (line) => {
-  const clean = line.toString().trim();
-  if (!clean) return;
-  consoleLogs.push(clean);
-  if (consoleLogs.length > 500) consoleLogs.shift();
-  if (clean.includes("Done (") && clean.includes("For help, type")) serverStatus = "ONLINE";
-  const joinMatch = clean.match(/(\w+)\[\/.*\] logged in/);
-  if (joinMatch && !onlinePlayers.includes(joinMatch[1])) onlinePlayers.push(joinMatch[1]);
-  const leftMatch = clean.match(/(\w+) lost connection/);
-  if (leftMatch) onlinePlayers = onlinePlayers.filter(p => p !== leftMatch[1]);
-};
-
-const addTunnelLog = (line) => {
-  const clean = line.toString().trim();
-  if (!clean) return;
-  tunnelLogs.push(clean);
-  if (tunnelLogs.length > 100) tunnelLogs.shift();
-};
-
-function downloadFile(fileUrl, destPath) {
-  return new Promise((resolve, reject) => {
-    const get = (urlStr) => {
-      const client = urlStr.startsWith("https") ? https : http;
-      client.get(urlStr, { headers: { "User-Agent": "Mozilla/5.0" } }, (res) => {
-        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
-          return get(new URL(res.headers.location, urlStr).href);
-        }
-        if (res.statusCode !== 200) return reject(new Error("HTTP " + res.statusCode));
-        const file = fs.createWriteStream(destPath);
-        res.pipe(file);
-        file.on("finish", () => file.close(resolve));
-      }).on("error", reject);
-    };
-    get(fileUrl);
-  });
+function getConfig() {
+  return JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+}
+function saveConfig(cfg) {
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2));
+}
+function addLog(line) {
+  consoleLogs.push(line);
+  if (consoleLogs.length > 300) consoleLogs.shift();
+}
+function addTunnelLog(line) {
+  tunnelLogs.push(line);
+  if (tunnelLogs.length > 150) tunnelLogs.shift();
 }
 
-// STATUS & CONSOLE
+function detectInstalledVersion() {
+  try {
+    const jarPath = path.join(SERVER_DIR, "server.jar");
+    if (fs.existsSync(jarPath)) {
+      const zip = new AdmZip(jarPath);
+      const entry = zip.getEntry("version.json");
+      if (entry) {
+        const vData = JSON.parse(entry.getData().toString("utf8"));
+        if (vData.id || vData.name) return String(vData.id || vData.name);
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
+function syncVersion(ver) {
+  if (!ver) return;
+  const cfg = getConfig();
+  if (cfg.mcVersion !== ver) {
+    cfg.mcVersion = ver;
+    saveConfig(cfg);
+  }
+}
+
+async function downloadFile(url, dest) {
+  const res = await fetch(url, { headers: { "User-Agent": "MinxPanel/4.0" } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+}
+
+app.get("/", (req, res) => res.sendFile(path.join(PANEL_DIR, "index.html")));
+
+// STATUS & LIVE VERSION SYNC
 app.get("/api/status", (req, res) => {
+  const detected = detectInstalledVersion();
+  if (detected) syncVersion(detected);
   res.json({
-    status: serverStatus,
-    players: onlinePlayers,
-    logs: consoleLogs,
-    tunnelLogs,
-    playitRunning: !!playitProcess,
-    minekubeRunning: !!minekubeProcess,
-    config
+    online: mcProcess !== null,
+    playitRunning: playitProcess !== null,
+    config: getConfig(),
+    logs: consoleLogs.slice(-140),
+    tunnelLogs: tunnelLogs.slice(-80)
   });
 });
 
+// POWER CONTROLS
 app.post("/api/power", (req, res) => {
   const { action } = req.body;
-  if (action === "start") {
-    if (mcProcess) return res.json({ error: "Server already running" });
-    const jarPath = path.join(SERVER_DIR, "server.jar");
-    if (!fs.existsSync(jarPath)) return res.json({ error: "server.jar not found!" });
+  const cfg = getConfig();
+
+  if (action === "start" || action === "restart") {
+    if (mcProcess) { mcProcess.kill("SIGKILL"); mcProcess = null; }
+    if (!fs.existsSync(cfg.javaPath)) {
+      addLog(`[ERROR] Java not found at ${cfg.javaPath}`);
+      return res.status(400).json({ error: "Java 25 missing!" });
+    }
+    if (!fs.existsSync(path.join(SERVER_DIR, "server.jar"))) {
+      addLog("[ERROR] server.jar missing!");
+      return res.status(400).json({ error: "server.jar missing!" });
+    }
     fs.writeFileSync(path.join(SERVER_DIR, "eula.txt"), "eula=true\n");
-    serverStatus = "STARTING";
-    onlinePlayers = [];
-    addLog("[MinxPanel] Starting Minecraft Server...");
-    mcProcess = spawn(config.javaPath, [`-Xmx${config.ram}`, `-Xms512M`, "-jar", "server.jar", "nogui"], { cwd: SERVER_DIR });
-    mcProcess.stdout.on("data", (d) => d.toString().split("\n").forEach(addLog));
-    mcProcess.stderr.on("data", (d) => d.toString().split("\n").forEach(addLog));
-    mcProcess.on("close", (code) => {
-      addLog(`[MinxPanel] Server stopped (code ${code}).`);
-      mcProcess = null;
-      serverStatus = "OFFLINE";
-      onlinePlayers = [];
-    });
+    const cleanRam = String(cfg.ram || "6600M").replace(/[^0-9]/g, "") || "6600";
+    addLog(`[MinxPanel] Starting Paper ${cfg.mcVersion} (${cleanRam}M RAM)...`);
+
+    mcProcess = spawn(cfg.javaPath, [
+      "-Xms256M", `-Xmx${cleanRam}M`, "-XX:+UseG1GC", "-jar", "server.jar", "nogui"
+    ], { cwd: SERVER_DIR });
+
+    mcProcess.stdout.on("data", d => d.toString().split("\n").filter(Boolean).forEach(line => {
+      const m = line.match(/Starting minecraft server version\s+([0-9a-zA-Z._-]+)/i);
+      if (m && m[1]) syncVersion(m[1]);
+      addLog(line);
+    }));
+    mcProcess.stderr.on("data", d => d.toString().split("\n").filter(Boolean).forEach(addLog));
+    mcProcess.on("error", err => { addLog(`[SPAWN ERROR] ${err.message}`); mcProcess = null; });
+    mcProcess.on("close", code => { addLog(`[MinxPanel] Server stopped (code ${code}).`); mcProcess = null; });
     return res.json({ ok: true });
   }
-  if (action === "stop" && mcProcess) {
-    mcProcess.stdin.write("stop\n");
+
+  if (action === "stop") {
+    if (mcProcess) {
+      mcProcess.stdin.write("stop\n");
+      setTimeout(() => { if (mcProcess) { mcProcess.kill("SIGKILL"); mcProcess = null; } }, 6000);
+    }
     return res.json({ ok: true });
   }
-  if (action === "restart" && mcProcess) {
-    serverStatus = "RESTARTING";
-    mcProcess.stdin.write("stop\n");
+
+  if (action === "kill") {
+    if (mcProcess) { mcProcess.kill("SIGKILL"); mcProcess = null; }
     return res.json({ ok: true });
   }
-  res.json({ ok: true });
 });
 
 app.post("/api/command", (req, res) => {
-  const { cmd } = req.body;
-  if (!mcProcess) return res.json({ error: "Server is offline" });
-  addLog(`> ${cmd}`);
-  mcProcess.stdin.write(cmd + "\n");
+  if (!mcProcess) return res.status(400).json({ error: "Server is offline" });
+  mcProcess.stdin.write(req.body.cmd + "\n");
+  addLog(`> ${req.body.cmd}`);
   res.json({ ok: true });
 });
 
-// LIVE PAPERMC VERSIONS
-app.get("/api/versions/list", async (req, res) => {
-  try {
-    const r = await fetch("https://api.papermc.io/v2/projects/paper");
-    const data = await r.json();
-    const versions = (data.versions || []).slice().reverse();
-    res.json({ versions });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+app.post("/api/settings", (req, res) => {
+  const cfg = getConfig();
+  if (req.body.ram) cfg.ram = req.body.ram;
+  saveConfig(cfg);
+  res.json({ ok: true });
 });
 
-app.post("/api/version/install", async (req, res) => {
+// PLAYIT.GG & MINEKUBE CONNECT
+app.post("/api/playit", async (req, res) => {
+  const { action, secretKey } = req.body;
+  const cfg = getConfig();
+  if (secretKey !== undefined) { cfg.playitKey = secretKey; saveConfig(cfg); }
+  if (action === "stop") {
+    if (playitProcess) { playitProcess.kill("SIGKILL"); playitProcess = null; }
+    addTunnelLog("[Playit.gg] Stopped.");
+    return res.json({ ok: true });
+  }
   try {
-    const { version, url } = req.body;
-    let dlUrl = url;
-    if (!dlUrl) {
-      const apiRes = await fetch(`https://api.papermc.io/v2/projects/paper/versions/${version}/builds`);
-      const data = await apiRes.json();
-      if (!data.builds || !data.builds.length) return res.status(400).json({ error: "Version not found" });
-      const latest = data.builds[data.builds.length - 1];
-      dlUrl = `https://api.papermc.io/v2/projects/paper/versions/${version}/builds/${latest.build}/downloads/${latest.downloads.application.name}`;
-    }
-    await downloadFile(dlUrl, path.join(SERVER_DIR, "server.jar"));
-    config.mcVersion = version;
-    saveConfig();
-    res.json({ ok: true, version });
-  } catch (e) { res.status(400).json({ error: e.message }); }
-});
-
-app.post("/api/java/install", async (req, res) => {
-  try {
-    const { javaVer } = req.body;
-    const targetDir = path.join(JAVA_DIR, `jdk${javaVer}`);
-    if (!fs.existsSync(targetDir)) {
-      const url = `https://api.adoptium.net/v3/binary/latest/${javaVer}/ga/linux/x64/jdk/hotspot/normal/eclipse`;
-      const tgz = path.join(JAVA_DIR, `jdk${javaVer}.tar.gz`);
-      await downloadFile(url, tgz);
-      fs.mkdirSync(targetDir, { recursive: true });
-      execSync(`tar -xzf "${tgz}" -C "${targetDir}" --strip-components=1 && rm "${tgz}"`);
-    }
-    config.javaPath = path.join(targetDir, "bin/java");
-    saveConfig();
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
-});
-
-// TUNNELS: PLAYIT.GG & MINEKUBE (DIRECT TOKEN + PLUGIN CONFIG.YML)
-const upload = multer({ dest: "/tmp/uploads/" });
-
-app.post("/api/tunnel/playit", async (req, res) => {
-  try {
-    const { action, secretKey } = req.body;
-    if (action === "stop") {
-      if (playitProcess) { playitProcess.kill(); playitProcess = null; }
-      addTunnelLog("[Playit.gg] Stopped.");
-      return res.json({ ok: true });
-    }
-    if (playitProcess) return res.json({ error: "Playit.gg already running!" });
-    if (secretKey !== undefined) { config.playitKey = secretKey.trim(); saveConfig(); }
-
-    const binPath = path.join(TUNNEL_DIR, "playit-linux-amd64");
+    const binPath = path.join(TUNNEL_DIR, "playit");
     if (!fs.existsSync(binPath)) {
       addTunnelLog("[Playit.gg] Downloading agent...");
       await downloadFile("https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-linux-amd64", binPath);
       fs.chmodSync(binPath, 0o755);
     }
-    const args = config.playitKey ? ["--secret", config.playitKey] : [];
-    addTunnelLog("[Playit.gg] Connecting...");
-    playitProcess = spawn(binPath, args, { cwd: TUNNEL_DIR });
-    playitProcess.stdout.on("data", d => d.toString().split("\n").forEach(addTunnelLog));
-    playitProcess.stderr.on("data", d => d.toString().split("\n").forEach(addTunnelLog));
-    playitProcess.on("close", () => { playitProcess = null; addTunnelLog("[Playit.gg] Exited."); });
+    if (playitProcess) playitProcess.kill("SIGKILL");
+    playitProcess = spawn(binPath, cfg.playitKey ? ["--secret", cfg.playitKey] : [], { cwd: TUNNEL_DIR });
+    playitProcess.stdout.on("data", d => d.toString().split("\n").filter(Boolean).forEach(l => addTunnelLog("[Playit] " + l)));
+    playitProcess.stderr.on("data", d => d.toString().split("\n").filter(Boolean).forEach(l => addTunnelLog("[Playit] " + l)));
+    playitProcess.on("close", () => { playitProcess = null; });
+    addTunnelLog("[Playit.gg] Tunnel started!");
     res.json({ ok: true });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-// MineKube Direct Token Mode (Gate / Connect)
-app.post("/api/tunnel/minekube-direct", async (req, res) => {
+app.post("/api/minekube/auto-install", async (req, res) => {
   try {
-    const { action, token } = req.body;
-    if (action === "stop") {
-      if (minekubeProcess) { minekubeProcess.kill(); minekubeProcess = null; }
-      addTunnelLog("[MineKube Direct] Stopped.");
-      return res.json({ ok: true });
-    }
-    if (minekubeProcess) return res.json({ error: "MineKube already running!" });
-    if (!token || !token.trim()) return res.json({ error: "Please enter MineKube Auth Token!" });
-
-    config.minekubeToken = token.trim();
-    saveConfig();
-
-    const gateBin = path.join(TUNNEL_DIR, "gate");
-    if (!fs.existsSync(gateBin)) {
-      addTunnelLog("[MineKube] Downloading MineKube Gate...");
-      await downloadFile("https://github.com/minekube/gate/releases/latest/download/gate_linux_amd64", gateBin);
-      fs.chmodSync(gateBin, 0o755);
-    }
-    const gateCfg = path.join(TUNNEL_DIR, "config.yml");
-    fs.writeFileSync(gateCfg, `config:\n  bind: 0.0.0.0:25566\n  servers:\n    lobby: localhost:25565\nconnect:\n  enabled: true\n  token: "${config.minekubeToken}"\n`);
-    addTunnelLog("[MineKube Direct] Connecting with Auth Token...");
-    minekubeProcess = spawn(gateBin, ["-c", gateCfg], { cwd: TUNNEL_DIR });
-    minekubeProcess.stdout.on("data", d => d.toString().split("\n").forEach(addTunnelLog));
-    minekubeProcess.stderr.on("data", d => d.toString().split("\n").forEach(addTunnelLog));
-    minekubeProcess.on("close", () => { minekubeProcess = null; addTunnelLog("[MineKube Direct] Exited."); });
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
-});
-
-// MineKube Plugin Mode (Uploads plugin .jar + Auto-writes token in plugins/MinekubeConnect/config.yml)
-app.post("/api/tunnel/minekube-plugin", upload.single("pluginJar"), (req, res) => {
-  try {
-    const token = (req.body.token || "").trim();
     const pluginsDir = path.join(SERVER_DIR, "plugins");
-    const mkCfgDir = path.join(pluginsDir, "MinekubeConnect");
-    fs.mkdirSync(mkCfgDir, { recursive: true });
+    fs.mkdirSync(pluginsDir, { recursive: true });
+    const r = await fetch("https://api.modrinth.com/v2/project/minekube-connect/version");
+    const versions = await r.json();
+    const file = versions[0].files.find(f => f.filename.endsWith(".jar")) || versions[0].files[0];
+    await downloadFile(file.url, path.join(pluginsDir, "MinekubeConnect.jar"));
+    addTunnelLog("[MineKube] MinekubeConnect.jar installed! Restart server now.");
+    res.json({ ok: true, filename: file.filename });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
 
-    if (req.file) {
-      fs.renameSync(req.file.path, path.join(pluginsDir, req.file.originalname));
-    }
-    if (token) {
-      config.minekubeToken = token;
-      saveConfig();
-      fs.writeFileSync(path.join(mkCfgDir, "config.yml"), `# Auto-configured by MinxPanel\ntoken: "${token}"\nenabled: true\n`);
-    }
-    addTunnelLog("[MineKube Plugin] Plugin & config.yml token saved! Restart MC server to apply.");
+app.post("/api/minekube/save-config", (req, res) => {
+  try {
+    const { endpoint, token } = req.body;
+    const mkDir = path.join(SERVER_DIR, "plugins", "MinekubeConnect");
+    fs.mkdirSync(mkDir, { recursive: true });
+    let yml = "# Configured by MinxPanel\n";
+    if (endpoint && endpoint.trim()) yml += `endpoint: "${endpoint.trim()}"\n`;
+    if (token && token.trim()) yml += `token: "${token.trim()}"\n`;
+    yml += "enabled: true\n";
+    fs.writeFileSync(path.join(mkDir, "config.yml"), yml);
+    addTunnelLog("[MineKube] Endpoint & Token saved to config.yml! Restart server.");
     res.json({ ok: true });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-// FILE MANAGER
-const safePath = (rel = "") => {
-  const resolved = path.resolve(SERVER_DIR, rel.replace(/^\/+/, ""));
-  if (!resolved.startsWith(SERVER_DIR)) throw new Error("Invalid path");
-  return resolved;
-};
-
+// PRO FILE MANAGER
 app.get("/api/files", (req, res) => {
-  try {
-    const dir = safePath(req.query.path || "");
-    const items = fs.readdirSync(dir).map(name => {
-      const full = path.join(dir, name);
-      const stat = fs.statSync(full);
-      return { name, isDir: stat.isDirectory(), size: stat.size };
-    }).sort((a, b) => b.isDir - a.isDir || a.name.localeCompare(b.name));
-    res.json({ path: req.query.path || "", items });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  const target = path.join(SERVER_DIR, req.query.path || "");
+  if (!fs.existsSync(target)) return res.json([]);
+  const items = fs.readdirSync(target).map(name => ({
+    name,
+    isDir: fs.statSync(path.join(target, name)).isDirectory()
+  }));
+  items.sort((a, b) => (b.isDir - a.isDir) || a.name.localeCompare(b.name));
+  res.json(items);
 });
-
-app.get("/api/files/read", (req, res) => {
-  try { res.json({ content: fs.readFileSync(safePath(req.query.path), "utf8") }); }
-  catch (e) { res.status(400).json({ error: e.message }); }
-});
-
-app.post("/api/files/write", (req, res) => {
-  try { fs.writeFileSync(safePath(req.body.path), req.body.content, "utf8"); res.json({ ok: true }); }
-  catch (e) { res.status(400).json({ error: e.message }); }
-});
-
-app.post("/api/files/upload", upload.array("files"), (req, res) => {
-  try {
-    const targetDir = safePath(req.body.path || "");
-    for (const f of req.files) fs.renameSync(f.path, path.join(targetDir, f.originalname));
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
-});
-
-app.post("/api/files/url-download", async (req, res) => {
-  try {
-    const { url, dir, filename } = req.body;
-    const targetDir = safePath(dir || "");
-    const name = filename || path.basename(new URL(url).pathname) || "downloaded.file";
-    await downloadFile(url, path.join(targetDir, name));
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
-});
-
-app.post("/api/files/delete", (req, res) => {
-  try {
-    for (const item of req.body.items) fs.rmSync(safePath(item), { recursive: true, force: true });
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
-});
-
+app.get("/api/files/read", (req, res) => res.json({ content: fs.readFileSync(path.join(SERVER_DIR, req.query.path || ""), "utf8") }));
+app.post("/api/files/save", (req, res) => { fs.writeFileSync(path.join(SERVER_DIR, req.body.path), req.body.content); res.json({ ok: true }); });
+app.post("/api/files/mkdir", (req, res) => { fs.mkdirSync(path.join(SERVER_DIR, req.body.path), { recursive: true }); res.json({ ok: true }); });
 app.post("/api/files/rename", (req, res) => {
-  try { fs.renameSync(safePath(req.body.oldPath), safePath(req.body.newPath)); res.json({ ok: true }); }
-  catch (e) { res.status(400).json({ error: e.message }); }
+  const oldP = path.join(SERVER_DIR, req.body.oldPath);
+  fs.renameSync(oldP, path.join(path.dirname(oldP), req.body.newName));
+  res.json({ ok: true });
 });
-
-app.post("/api/files/archive", (req, res) => {
+app.post("/api/files/zip", (req, res) => {
   try {
-    const { items, zipName, dir } = req.body;
+    const paths = req.body.paths || [];
+    const curDir = req.body.currentDir || "";
     const zip = new AdmZip();
-    for (const item of items) {
-      const full = safePath(item);
-      if (fs.statSync(full).isDirectory()) zip.addLocalFolder(full, path.basename(full));
-      else zip.addLocalFile(full);
-    }
-    zip.writeZip(path.join(safePath(dir || ""), zipName || `archive-${Date.now()}.zip`));
-    res.json({ ok: true });
+    paths.forEach(p => {
+      const full = path.join(SERVER_DIR, p);
+      if (fs.existsSync(full)) {
+        if (fs.statSync(full).isDirectory()) zip.addLocalFolder(full, path.basename(full));
+        else zip.addLocalFile(full);
+      }
+    });
+    const zipName = paths.length === 1 ? path.basename(paths[0]) + ".zip" : `archive-${Date.now()}.zip`;
+    zip.writeZip(path.join(SERVER_DIR, curDir, zipName));
+    res.json({ ok: true, zipName });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
-
 app.post("/api/files/extract", (req, res) => {
   try {
-    const full = safePath(req.body.path);
-    new AdmZip(full).extractAllTo(path.dirname(full), true);
+    const zipPath = path.join(SERVER_DIR, req.body.path);
+    new AdmZip(zipPath).extractAllTo(path.dirname(zipPath), true);
     res.json({ ok: true });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
-
 app.get("/api/files/download", (req, res) => {
-  try { res.download(safePath(req.query.path)); }
-  catch (e) { res.status(400).json({ error: e.message }); }
+  const target = path.join(SERVER_DIR, req.query.path || "");
+  if (fs.existsSync(target) && !fs.statSync(target).isDirectory()) return res.download(target);
+  res.status(404).send("Not found");
+});
+app.post("/api/files/upload", upload.single("file"), (req, res) => {
+  const destDir = path.join(SERVER_DIR, req.body.path || "");
+  fs.mkdirSync(destDir, { recursive: true });
+  fs.renameSync(req.file.path, path.join(destDir, req.file.originalname));
+  res.json({ ok: true });
+});
+app.post("/api/files/delete", (req, res) => {
+  const paths = req.body.paths || (req.body.path ? [req.body.path] : []);
+  paths.forEach(p => fs.rmSync(path.join(SERVER_DIR, p), { recursive: true, force: true }));
+  res.json({ ok: true });
 });
 
-// PLUGINS
-app.get("/api/plugins/search", async (req, res) => {
+// PRO PLUGIN STORE (MODRINTH + SPIGOT)
+app.post("/api/plugins/search", async (req, res) => {
   try {
-    const q = encodeURIComponent(req.query.q || "");
-    const r = await fetch(`https://api.modrinth.com/v2/search?query=${q}&facets=[["categories:paper","categories:spigot"],["project_type:mod"]]&limit=20`);
-    const data = await r.json();
-    res.json(data.hits || []);
+    const q = (req.body.query || "").trim();
+    const source = req.body.source || "all";
+    const page = Math.max(1, parseInt(req.body.page) || 1);
+    const limit = source === "all" ? 5 : 8;
+    const offset = (page - 1) * limit;
+    const srvVer = String(getConfig().mcVersion || "26.3");
+    let results = [];
+
+    if (source === "all" || source === "modrinth") {
+      try {
+        const mUrl = q
+          ? `https://api.modrinth.com/v2/search?query=${encodeURIComponent(q)}&facets=[["project_type:plugin"]]&limit=${limit}&offset=${offset}`
+          : `https://api.modrinth.com/v2/search?facets=[["project_type:plugin"]]&index=downloads&limit=${limit}&offset=${offset}`;
+        const mr = await (await fetch(mUrl)).json();
+        (mr.hits || []).forEach(h => {
+          const vers = h.versions || [];
+          results.push({
+            id: h.project_id, source: "modrinth", title: h.title,
+            description: h.description || "Modrinth Plugin",
+            icon: h.icon_url || "https://cdn.modrinth.com/assets/unknown_server.png",
+            downloads: h.downloads || 0, versions: vers,
+            compatible: vers.includes(srvVer) || vers.some(v => v.startsWith(srvVer.split(".")[0] + "."))
+          });
+        });
+      } catch (e) {}
+    }
+
+    if (source === "all" || source === "spigot") {
+      try {
+        const sUrl = q
+          ? `https://api.spiget.org/v2/search/resources/${encodeURIComponent(q)}?size=${limit}&page=${page}`
+          : `https://api.spiget.org/v2/resources/free?size=${limit}&page=${page}&sort=-downloads`;
+        const sr = await (await fetch(sUrl, { headers: { "User-Agent": "MinxPanel/4.0" } })).json();
+        if (Array.isArray(sr)) {
+          sr.forEach(s => {
+            const vers = s.testedVersions || [];
+            results.push({
+              id: String(s.id), source: "spigot", title: s.name,
+              description: s.tag || "SpigotMC Plugin",
+              icon: (s.icon && s.icon.url) ? `https://www.spigotmc.org/${s.icon.url}` : "https://static.spigotmc.org/styles/spigot/xenforo/avatars/avatar_s.png",
+              downloads: s.downloads || 0, versions: vers,
+              compatible: vers.includes(srvVer) || vers.some(v => srvVer.startsWith(v))
+            });
+          });
+        }
+      } catch (e) {}
+    }
+    res.json({ hits: results, page, srvVer });
+  } catch (e) { res.json({ hits: [], page: 1, srvVer: "26.3" }); }
+});
+
+app.get("/api/plugins/details", async (req, res) => {
+  try {
+    const { source, id } = req.query;
+    if (source === "modrinth") {
+      const p = await (await fetch(`https://api.modrinth.com/v2/project/${id}`)).json();
+      return res.json({ title: p.title, body: p.body || p.description || "", icon: p.icon_url || "https://cdn.modrinth.com/assets/unknown_server.png", downloads: p.downloads || 0, versions: p.game_versions || [], source: "Modrinth" });
+    } else {
+      const s = await (await fetch(`https://api.spiget.org/v2/resources/${id}`, { headers: { "User-Agent": "MinxPanel/4.0" } })).json();
+      let body = s.tag || "";
+      if (s.description) { try { body = Buffer.from(s.description, "base64").toString("utf8").replace(/<[^>]*>?/gm, " "); } catch (e) {} }
+      return res.json({ title: s.name, body: body.slice(0, 3500), icon: (s.icon && s.icon.url) ? `https://www.spigotmc.org/${s.icon.url}` : "https://static.spigotmc.org/styles/spigot/xenforo/avatars/avatar_s.png", downloads: s.downloads || 0, versions: s.testedVersions || [], source: "SpigotMC" });
+    }
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-app.get("/api/plugins/versions/:id", async (req, res) => {
+app.get("/api/plugins/versions", async (req, res) => {
   try {
-    const r = await fetch(`https://api.modrinth.com/v2/project/${req.params.id}/version`);
-    const data = await r.json();
-    res.json(data.map(v => ({
-      version_number: v.version_number,
-      game_versions: v.game_versions,
-      file: v.files[0],
-      compatible: config.mcVersion === "Unknown" ? true : v.game_versions.some(g => config.mcVersion.includes(g))
-    })));
+    const { source, id } = req.query;
+    const srvVer = String(getConfig().mcVersion || "26.3");
+    if (source === "modrinth") {
+      const list = await (await fetch(`https://api.modrinth.com/v2/project/${id}/version`)).json();
+      return res.json({
+        srvVer,
+        versions: (list || []).slice(0, 25).map(v => {
+          const file = v.files.find(f => f.filename.endsWith(".jar")) || v.files[0];
+          const gVers = v.game_versions || [];
+          return { name: v.name || v.version_number, gameVersions: gVers, compatible: gVers.includes(srvVer) || gVers.some(g => g.startsWith(srvVer.split(".")[0] + ".")), downloadUrl: file ? file.url : "", filename: file ? file.filename : `${id}.jar` };
+        })
+      });
+    } else {
+      const list = await (await fetch(`https://api.spiget.org/v2/resources/${id}/versions?size=20&sort=-id`, { headers: { "User-Agent": "MinxPanel/4.0" } })).json();
+      const info = await (await fetch(`https://api.spiget.org/v2/resources/${id}`, { headers: { "User-Agent": "MinxPanel/4.0" } })).json();
+      const tested = info.testedVersions || [];
+      return res.json({
+        srvVer,
+        versions: (Array.isArray(list) ? list : []).map(v => ({
+          name: v.name || `Version ${v.id}`, gameVersions: tested, compatible: tested.includes(srvVer) || tested.some(x => srvVer.startsWith(x)),
+          downloadUrl: `https://api.spiget.org/v2/resources/${id}/versions/${v.id}/download`,
+          filename: `${(info.name || id).replace(/[^a-zA-Z0-9_-]/g, "")}-${v.id}.jar`
+        }))
+      });
+    }
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
 app.post("/api/plugins/install", async (req, res) => {
   try {
-    const { url, filename } = req.body;
+    const { downloadUrl, filename } = req.body;
     const pluginsDir = path.join(SERVER_DIR, "plugins");
     fs.mkdirSync(pluginsDir, { recursive: true });
-    await downloadFile(url, path.join(pluginsDir, filename));
-    res.json({ ok: true });
+    await downloadFile(downloadUrl, path.join(pluginsDir, filename));
+    res.json({ ok: true, filename });
+  } catch (e) { res.status(400).json({ error: "External link or download failed: " + e.message }); }
+});
+
+// PAPERMC ALL VERSIONS & BUILDS API
+app.get("/api/paper/versions", async (req, res) => {
+  try {
+    const r = await fetch("https://api.papermc.io/v2/projects/paper");
+    const data = await r.json();
+    res.json({ versions: (data.versions || []).slice().reverse(), current: getConfig().mcVersion || "26.3" });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-// PROPERTIES
-app.get("/api/properties", (req, res) => {
-  const propFile = path.join(SERVER_DIR, "server.properties");
-  const defaults = {
-    "motd": "A MinxPanel Mobile Server",
-    "online-mode": "false",
-    "gamemode": "survival",
-    "difficulty": "normal",
-    "max-players": "20",
-    "pvp": "true",
-    "allow-flight": "true",
-    "view-distance": "8",
-    "simulation-distance": "6",
-    "spawn-protection": "0",
-    "white-list": "false",
-    "enable-command-block": "true"
-  };
-  if (fs.existsSync(propFile)) {
-    fs.readFileSync(propFile, "utf8").split("\n").forEach(line => {
-      if (!line || line.startsWith("#") || !line.includes("=")) return;
-      const idx = line.indexOf("=");
-      defaults[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
-    });
-  }
-  res.json(defaults);
-});
-
-app.post("/api/properties", (req, res) => {
-  const propFile = path.join(SERVER_DIR, "server.properties");
-  const lines = ["#Minecraft server properties"];
-  for (const [k, v] of Object.entries(req.body)) lines.push(`${k}=${v}`);
-  fs.writeFileSync(propFile, lines.join("\n") + "\n");
-  res.json({ ok: true });
-});
-
-// BACKUPS
-app.get("/api/backups", (req, res) => {
-  const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith(".zip")).map(name => {
-    const stat = fs.statSync(path.join(BACKUP_DIR, name));
-    return { name, size: stat.size, mtime: stat.mtime };
-  }).sort((a, b) => b.mtime - a.mtime);
-  res.json(files);
-});
-
-app.post("/api/backups/create", (req, res) => {
+app.get("/api/paper/builds/:ver", async (req, res) => {
   try {
-    const zip = new AdmZip();
-    fs.readdirSync(SERVER_DIR).forEach(item => {
-      const full = path.join(SERVER_DIR, item);
-      if (fs.statSync(full).isDirectory()) zip.addLocalFolder(full, item);
-      else zip.addLocalFile(full);
-    });
-    const name = `backup-${Date.now()}.zip`;
-    zip.writeZip(path.join(BACKUP_DIR, name));
-    res.json({ ok: true });
+    const r = await fetch(`https://api.papermc.io/v2/projects/paper/versions/${req.params.ver}`);
+    const data = await r.json();
+    res.json({ builds: (data.builds || []).slice().reverse() });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-app.post("/api/backups/import-link", async (req, res) => {
+app.post("/api/version/install", async (req, res) => {
   try {
-    let { url, name } = req.body;
-    if (url.includes("mediafire.com/file/")) {
-      const html = await (await fetch(url)).text();
-      const match = html.match(/https:\/\/download[0-9]+\.mediafire\.com\/[^"']+/);
-      if (match) url = match[0];
+    const ver = req.body.version || "26.3";
+    let build = req.body.build || "latest";
+    if (build === "latest") {
+      const bData = await (await fetch(`https://api.papermc.io/v2/projects/paper/versions/${ver}`)).json();
+      build = bData.builds[bData.builds.length - 1];
     }
-    const gdMatch = url.match(/drive\.google\.com\/file\/d\/([^/]+)/);
-    if (gdMatch) url = `https://drive.google.com/uc?export=download&id=${gdMatch[1]}`;
-    const fileName = (name && name.endsWith(".zip") ? name : `imported-${Date.now()}.zip`);
-    await downloadFile(url, path.join(BACKUP_DIR, fileName));
-    res.json({ ok: true });
+    const jarUrl = `https://api.papermc.io/v2/projects/paper/versions/${ver}/builds/${build}/downloads/paper-${ver}-${build}.jar`;
+    await downloadFile(jarUrl, path.join(SERVER_DIR, "server.jar"));
+    const cfg = getConfig(); cfg.mcVersion = ver; saveConfig(cfg);
+    res.json({ ok: true, version: ver, build });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-app.post("/api/backups/restore", (req, res) => {
+// PRO BACKUPS (MEDIAFIRE / DIRECT URL / UPLOAD)
+app.get("/api/backups", (req, res) => {
+  const list = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith(".zip")).map(name => ({
+    name, sizeMB: (fs.statSync(path.join(BACKUP_DIR, name)).size / (1024 * 1024)).toFixed(2)
+  }));
+  res.json(list);
+});
+app.post("/api/backups/create", (req, res) => {
+  const zip = new AdmZip(); zip.addLocalFolder(SERVER_DIR);
+  const name = `backup-${Date.now()}.zip`; zip.writeZip(path.join(BACKUP_DIR, name));
+  res.json({ ok: true, name });
+});
+app.post("/api/backups/import-url", async (req, res) => {
   try {
-    if (mcProcess) return res.status(400).json({ error: "Stop server first!" });
-    const backupFile = path.join(BACKUP_DIR, path.basename(req.body.name));
-    fs.readdirSync(SERVER_DIR).forEach(f => fs.rmSync(path.join(SERVER_DIR, f), { recursive: true, force: true }));
-    new AdmZip(backupFile).extractAllTo(SERVER_DIR, true);
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+    let url = (req.body.url || "").trim();
+    const autoRestore = !!req.body.autoRestore;
+    if (!url) return res.status(400).json({ error: "URL is required" });
+    if (url.includes("mediafire.com/file/")) {
+      const pageHtml = await (await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } })).text();
+      const match = pageHtml.match(/href="(https:\/\/download[0-9]+\.mediafire\.com\/[^"]+)"/);
+      if (match && match[1]) url = match[1];
+      else return res.status(400).json({ error: "Could not extract MediaFire direct link." });
+    }
+    const name = `imported-${Date.now()}.zip`;
+    const dest = path.join(BACKUP_DIR, name);
+    await downloadFile(url, dest);
+    if (autoRestore) new AdmZip(dest).extractAllTo(SERVER_DIR, true);
+    res.json({ ok: true, name, restored: autoRestore });
+  } catch (e) { res.status(400).json({ error: "Download failed: " + e.message }); }
 });
-
+app.post("/api/backups/upload", upload.single("file"), (req, res) => {
+  const name = req.file.originalname.endsWith(".zip") ? req.file.originalname : req.file.originalname + ".zip";
+  fs.renameSync(req.file.path, path.join(BACKUP_DIR, name));
+  res.json({ ok: true, name });
+});
+app.get("/api/backups/download", (req, res) => {
+  const target = path.join(BACKUP_DIR, req.query.name || "");
+  if (fs.existsSync(target)) return res.download(target);
+  res.status(404).send("Not found");
+});
+app.post("/api/backups/restore", (req, res) => {
+  new AdmZip(path.join(BACKUP_DIR, req.body.name)).extractAllTo(SERVER_DIR, true);
+  res.json({ ok: true });
+});
 app.post("/api/backups/delete", (req, res) => {
-  fs.rmSync(path.join(BACKUP_DIR, path.basename(req.body.name)), { force: true });
+  fs.rmSync(path.join(BACKUP_DIR, req.body.name), { force: true });
   res.json({ ok: true });
 });
 
-app.post("/api/settings", (req, res) => {
-  config = { ...config, ...req.body };
-  saveConfig();
+// SERVER PROPERTIES API
+app.get("/api/properties", (req, res) => {
+  const propPath = path.join(SERVER_DIR, "server.properties");
+  if (!fs.existsSync(propPath)) return res.json({ exists: false, props: {} });
+  const props = {};
+  fs.readFileSync(propPath, "utf8").split("\n").forEach(l => {
+    if (l && !l.startsWith("#") && l.includes("=")) {
+      const idx = l.indexOf("=");
+      props[l.slice(0, idx).trim()] = l.slice(idx + 1).trim();
+    }
+  });
+  res.json({ exists: true, props });
+});
+app.post("/api/properties", (req, res) => {
+  const propPath = path.join(SERVER_DIR, "server.properties");
+  const updates = req.body.props || {};
+  let lines = fs.existsSync(propPath) ? fs.readFileSync(propPath, "utf8").split("\n") : [];
+  const handled = new Set();
+  lines = lines.map(l => {
+    if (l && !l.startsWith("#") && l.includes("=")) {
+      const key = l.slice(0, l.indexOf("=")).trim();
+      if (updates[key] !== undefined) { handled.add(key); return `${key}=${updates[key]}`; }
+    }
+    return l;
+  });
+  Object.keys(updates).forEach(k => { if (!handled.has(k)) lines.push(`${k}=${updates[k]}`); });
+  fs.writeFileSync(propPath, lines.join("\n"));
   res.json({ ok: true });
 });
 
-app.get("/", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
-app.listen(8080, () => console.log("MinxPanel Mobile Pro running on 8080"));
-EOF_SERVER
+app.listen(8080, "0.0.0.0", () => console.log("MinxPanel Mobile Pro v4.0 Premium running on 8080"));
+EOF_SRV
 
-# 5. Write Mobile-First App UI (index.html)
-echo "[5/5] Writing Mobile-First Premium App UI..."
+# 6. Write Ultra-Premium Glassmorphism Dark UI (index.html)
+echo "[5/5] Writing Ultra-Premium UI..."
 cat << 'EOF_HTML' > /data/panel/index.html
 <!DOCTYPE html>
 <html lang="en">
@@ -529,512 +575,769 @@ cat << 'EOF_HTML' > /data/panel/index.html
 <title>MinxPanel Mobile Pro</title>
 <style>
   :root {
-    --bg: #090c12; --card: #121722; --card2: #1b2232; --border: #273248;
-    --accent: #6366f1; --green: #10b981; --red: #ef4444; --yellow: #f59e0b;
-    --text: #f8fafc; --muted: #94a3b8;
+    --bg:#060913; --card:rgba(17,24,39,0.86); --border:rgba(59,130,246,0.18);
+    --accent:#3b82f6; --accent2:#6366f1; --green:#10b981; --red:#ef4444;
+    --text:#f8fafc; --muted:#94a3b8;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; -webkit-tap-highlight-color: transparent; }
-  body { background: var(--bg); color: var(--text); padding-bottom: 78px; min-height: 100vh; }
-
-  /* Mobile Top App Header */
+  * { box-sizing:border-box; margin:0; padding:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  body {
+    background: radial-gradient(circle at top right, rgba(59,130,246,0.15), transparent 45%),
+                radial-gradient(circle at bottom left, rgba(16,185,129,0.1), transparent 45%),
+                var(--bg);
+    color:var(--text); min-height:100vh; padding-bottom:28px;
+  }
   header {
-    position: sticky; top: 0; z-index: 40;
-    background: rgba(18, 23, 34, 0.92); backdrop-filter: blur(12px);
-    border-bottom: 1px solid var(--border);
-    padding: 14px 16px; display: flex; justify-content: space-between; align-items: center;
+    position:sticky; top:0; z-index:20;
+    background:rgba(10,14,26,0.88); backdrop-filter:blur(14px);
+    border-bottom:1px solid var(--border); padding:12px 16px;
+    display:flex; justify-content:space-between; align-items:center;
+    box-shadow:0 4px 20px rgba(0,0,0,0.4);
   }
-  .brand { font-size: 1.2rem; font-weight: 800; background: linear-gradient(90deg, #818cf8, #38bdf8); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-  .pills { display: flex; gap: 6px; align-items: center; }
-  .pill { padding: 5px 10px; border-radius: 99px; font-size: 0.75rem; font-weight: 700; background: var(--card2); border: 1px solid var(--border); }
-  .pill.ONLINE { color: var(--green); border-color: var(--green); background: rgba(16,185,129,0.12); }
-  .pill.OFFLINE { color: var(--red); border-color: var(--red); background: rgba(239,68,68,0.12); }
-  .pill.STARTING, .pill.RESTARTING { color: var(--yellow); border-color: var(--yellow); }
-
-  main { padding: 14px; max-width: 720px; margin: 0 auto; }
-  .tab { display: none; animation: fadeIn 0.18s ease; }
-  .tab.active { display: block; }
-  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
-
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 16px; margin-bottom: 14px; box-shadow: 0 4px 20px rgba(0,0,0,0.25); }
-  .card h3 { font-size: 1rem; margin-bottom: 12px; color: #e2e8f0; }
-
-  /* Mobile Big Touch Buttons */
-  .power-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
-  .quick-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+  .brand { font-weight:800; font-size:1.08rem; display:flex; align-items:center; gap:10px; letter-spacing:0.2px; }
+  .menu-btn {
+    background:linear-gradient(135deg,#1e293b,#0f172a); border:1px solid var(--border);
+    color:#fff; border-radius:10px; padding:7px 12px; font-size:1.15rem; cursor:pointer; line-height:1;
+    box-shadow:0 2px 10px rgba(0,0,0,0.3);
+  }
+  .badge { font-size:0.7rem; padding:3px 10px; border-radius:99px; font-weight:800; letter-spacing:0.4px; }
+  .online { background:rgba(16,185,129,0.18); color:#34d399; border:1px solid rgba(16,185,129,0.4); box-shadow:0 0 12px rgba(16,185,129,0.25); }
+  .offline { background:rgba(239,68,68,0.18); color:#f87171; border:1px solid rgba(239,68,68,0.35); }
+  .drawer-backdrop { display:none; position:fixed; inset:0; background:rgba(3,6,14,0.8); backdrop-filter:blur(5px); z-index:40; }
+  .drawer-backdrop.open { display:block; }
+  .left-drawer {
+    position:fixed; top:0; left:-280px; bottom:0; width:268px;
+    background:linear-gradient(180deg,#0f172a 0%,#090e1c 100%);
+    border-right:1px solid var(--border); z-index:45;
+    transition:left 0.24s cubic-bezier(.4,0,.2,1);
+    display:flex; flex-direction:column; padding:18px 14px; overflow-y:auto;
+    box-shadow:10px 0 35px rgba(0,0,0,0.6);
+  }
+  .left-drawer.open { left:0; }
+  .drawer-head { display:flex; justify-content:space-between; align-items:center; padding-bottom:14px; margin-bottom:12px; border-bottom:1px solid var(--border); font-weight:900; font-size:1.05rem; }
+  .drawer-item {
+    width:100%; background:transparent; border:1px solid transparent; border-radius:12px;
+    color:var(--muted); display:flex; align-items:center; gap:12px; font-size:0.92rem;
+    font-weight:700; padding:12px 13px; cursor:pointer; text-align:left; margin-bottom:6px; transition:all 0.16s ease;
+  }
+  .drawer-item:hover { background:rgba(59,130,246,0.1); color:#fff; }
+  .drawer-item.active {
+    background:linear-gradient(135deg,var(--accent),var(--accent2));
+    color:#fff; border-color:rgba(96,165,250,0.5); box-shadow:0 4px 16px rgba(59,130,246,0.35);
+  }
+  main { padding:14px; max-width:680px; margin:auto; }
+  .tab { display:none; animation:fadeIn 0.2s ease; }
+  .tab.active { display:block; }
+  @keyframes fadeIn { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:translateY(0); } }
+  .card {
+    background:var(--card); backdrop-filter:blur(12px);
+    border:1px solid var(--border); border-radius:16px; padding:15px; margin-bottom:14px;
+    box-shadow:0 8px 28px rgba(0,0,0,0.35);
+  }
+  .card h3 { font-size:0.98rem; margin-bottom:10px; color:#fff; font-weight:800; }
+  .power-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-bottom:14px; }
   .btn {
-    padding: 12px 14px; border-radius: 12px; border: none; font-weight: 700;
-    cursor: pointer; color: #fff; background: var(--accent); font-size: 0.9rem;
-    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border:none; border-radius:11px; padding:10px 13px; font-weight:800; font-size:0.82rem;
+    cursor:pointer; color:#fff; background:linear-gradient(135deg,var(--accent),#2563eb);
+    transition:all 0.15s ease; box-shadow:0 4px 12px rgba(59,130,246,0.28);
   }
-  .btn:active { transform: scale(0.97); }
-  .btn-green { background: var(--green); }
-  .btn-red { background: var(--red); }
-  .btn-yellow { background: var(--yellow); color: #000; }
-  .btn-dark { background: var(--card2); border: 1px solid var(--border); color: var(--text); }
-  .btn-sm { padding: 8px 11px; font-size: 0.8rem; border-radius: 9px; }
-
+  .btn:active { transform:scale(0.95); }
+  .btn:disabled { opacity:0.45; }
+  .btn-green { background:linear-gradient(135deg,#10b981,#059669); box-shadow:0 4px 14px rgba(16,185,129,0.3); }
+  .btn-red { background:linear-gradient(135deg,#ef4444,#dc2626); box-shadow:0 4px 14px rgba(239,68,68,0.28); }
+  .btn-dark { background:#1e293b; border:1px solid rgba(148,163,184,0.22); box-shadow:none; }
   .console-box {
-    background: #05070b; border: 1px solid var(--border); border-radius: 14px;
-    height: 310px; overflow-y: auto; padding: 12px; font-family: monospace;
-    font-size: 0.8rem; line-height: 1.55; color: #cbd5e1; margin-bottom: 10px;
-    word-break: break-word;
+    background:#04070f; border:1px solid var(--border); border-radius:12px;
+    padding:12px; height:340px; overflow-y:auto; font-family:"JetBrains Mono",monospace;
+    font-size:0.76rem; line-height:1.5; color:#cbd5e1; white-space:pre-wrap; word-break:break-word;
   }
-  .input-row { display: flex; gap: 8px; margin-bottom: 10px; }
-  input, select, textarea {
-    background: var(--card2); border: 1px solid var(--border); color: var(--text);
-    padding: 12px 14px; border-radius: 12px; outline: none; font-size: 0.95rem; width: 100%;
+  .input-row { display:flex; gap:8px; margin-top:9px; }
+  input, select {
+    flex:1; background:#090d1a; border:1px solid var(--border); border-radius:11px;
+    padding:11px 12px; color:#fff; font-size:0.86rem; outline:none; transition:border 0.15s;
   }
-
-  /* File Manager Mobile Rows */
-  .file-row { display: flex; align-items: center; justify-content: space-between; padding: 13px 14px; border-bottom: 1px solid var(--border); gap: 10px; }
-  .file-left { display: flex; align-items: center; gap: 10px; overflow: hidden; flex: 1; }
-  .file-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 0.92rem; font-weight: 500; }
-  input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent); flex-shrink: 0; }
-
-  .dots { position: relative; }
-  .drop {
-    display: none; position: absolute; right: 0; top: 38px; background: var(--card2);
-    border: 1px solid var(--border); border-radius: 12px; z-index: 60; min-width: 150px;
-    box-shadow: 0 12px 30px rgba(0,0,0,0.65); overflow: hidden;
+  input:focus, select:focus { border-color:var(--accent); }
+  .list-item { display:flex; justify-content:space-between; align-items:center; padding:11px 8px; border-bottom:1px solid rgba(148,163,184,0.12); font-size:0.85rem; }
+  .list-item:last-child { border-bottom:none; }
+  .paper-hero {
+    background:linear-gradient(135deg, rgba(59,130,246,0.28), rgba(16,185,129,0.18));
+    border:1px solid rgba(96,165,250,0.45); border-radius:16px; padding:16px; margin-bottom:14px;
+    display:flex; justify-content:space-between; align-items:center;
+    box-shadow:0 8px 24px rgba(59,130,246,0.15);
   }
-  .drop.show { display: block; }
-  .drop button { width: 100%; text-align: left; background: none; border: none; color: var(--text); padding: 12px 14px; font-size: 0.9rem; border-bottom: 1px solid var(--border); }
-
-  /* Properties Mobile Boxes */
-  .prop-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .prop-box { background: var(--card2); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
-  .prop-box label { display: block; font-size: 0.72rem; color: var(--muted); font-weight: 700; text-transform: uppercase; margin-bottom: 6px; }
-
-  /* Mobile Bottom Navigation Bar */
-  nav.bottom-nav {
-    position: fixed; bottom: 0; left: 0; right: 0; z-index: 50;
-    background: rgba(18, 23, 34, 0.96); backdrop-filter: blur(14px);
-    border-top: 1px solid var(--border);
-    display: flex; justify-content: space-around; padding: 6px 4px;
-    overflow-x: auto;
+  .props-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(152px, 1fr)); gap:10px; }
+  .prop-box {
+    background:#090e1c; border:1px solid var(--border); border-radius:13px; padding:12px;
+    display:flex; flex-direction:column; justify-content:space-between; gap:10px;
   }
-  nav.bottom-nav button {
-    background: none; border: none; color: var(--muted);
-    display: flex; flex-direction: column; align-items: center; gap: 3px;
-    font-size: 0.68rem; font-weight: 600; padding: 6px 8px; border-radius: 10px; min-width: 52px;
-  }
-  nav.bottom-nav button span.ico { font-size: 1.2rem; }
-  nav.bottom-nav button.active { color: #818cf8; background: rgba(99, 102, 241, 0.14); }
-
-  .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.82); z-index: 100; align-items: flex-end; justify-content: center; }
-  .modal.show { display: flex; }
-  .modal-sheet {
-    background: var(--card); border-top: 1px solid var(--border);
-    border-radius: 20px 20px 0 0; width: 100%; max-width: 720px;
-    max-height: 85vh; overflow-y: auto; padding: 18px;
-  }
+  .prop-box-wide { grid-column: 1 / -1; }
+  .prop-title { font-size:0.82rem; font-weight:800; color:#fff; }
+  .prop-key { font-size:0.68rem; color:var(--muted); font-family:monospace; margin-top:2px; }
+  .switch { position:relative; display:inline-block; width:46px; height:26px; }
+  .switch input { opacity:0; width:0; height:0; }
+  .slider { position:absolute; cursor:pointer; inset:0; background:#1e293b; border:1px solid var(--border); transition:.2s; border-radius:26px; }
+  .slider:before { position:absolute; content:""; height:18px; width:18px; left:3px; bottom:3px; background:#94a3b8; transition:.2s; border-radius:50%; }
+  input:checked + .slider { background:var(--green); border-color:var(--green); }
+  input:checked + .slider:before { transform:translateX(20px); background:#fff; }
 </style>
 </head>
 <body>
 
 <header>
-  <div class="brand">⚡ MinxPanel</div>
-  <div class="pills">
-    <span id="statusBadge" class="pill OFFLINE">OFFLINE</span>
-    <span id="playerBadge" class="pill">👥 0</span>
-    <span id="verBadge" class="pill">26.3</span>
+  <div class="brand">
+    <button class="menu-btn" onclick="toggleDrawer()">☰</button>
+    <span>⚡ MinxPanel</span>
+    <span id="statusBadge" class="badge offline">OFFLINE</span>
   </div>
+  <div style="font-size:0.82rem;font-weight:900;color:#93c5fd;background:rgba(59,130,246,0.14);padding:4px 10px;border-radius:8px;border:1px solid rgba(59,130,246,0.3)" id="verLabel">26.3</div>
 </header>
+
+<div id="drawerBackdrop" class="drawer-backdrop" onclick="toggleDrawer(false)"></div>
+<aside id="leftDrawer" class="left-drawer">
+  <div class="drawer-head">
+    <span>⚡ MinxPanel Pro</span>
+    <button class="btn btn-dark" style="padding:4px 9px" onclick="toggleDrawer(false)">✕</button>
+  </div>
+  <button class="drawer-item active" onclick="switchTab('console',this)"><span>💻</span>Console</button>
+  <button class="drawer-item" onclick="switchTab('files',this);loadFiles('')"><span>📁</span>Files</button>
+  <button class="drawer-item" onclick="switchTab('plugins',this);searchPlugins(1)"><span>🧩</span>Plugins</button>
+  <button class="drawer-item" onclick="switchTab('versions',this);loadPaperVersions()"><span>📦</span>Version</button>
+  <button class="drawer-item" onclick="switchTab('backups',this);loadBackups()"><span>💾</span>Backup</button>
+  <button class="drawer-item" onclick="switchTab('players',this)"><span>👥</span>Players</button>
+  <button class="drawer-item" onclick="switchTab('props',this);loadProperties()"><span>⚙️</span>Properties</button>
+  <button class="drawer-item" onclick="switchTab('tunnels',this)"><span>🌐</span>Tunnel</button>
+</aside>
 
 <main>
   <!-- 1. CONSOLE -->
   <div id="tab-console" class="tab active">
     <div class="power-grid">
       <button class="btn btn-green" onclick="power('start')">▶ Start</button>
-      <button class="btn btn-yellow" onclick="power('restart')">🔄 Restart</button>
+      <button class="btn" onclick="power('restart')">🔄 Restart</button>
       <button class="btn btn-red" onclick="power('stop')">⏹ Stop</button>
+      <button class="btn btn-dark" onclick="power('kill')">💀 Kill</button>
     </div>
-    <div class="quick-grid">
-      <button class="btn btn-dark btn-sm" onclick="quickOp()">👑 Give OP</button>
-      <button class="btn btn-dark btn-sm" onclick="sendCmd('gamerule keepInventory true')">🎒 KeepInv ON</button>
-      <button class="btn btn-dark btn-sm" onclick="sendCmd('gamerule keepInventory false')">🎒 KeepInv OFF</button>
-    </div>
-    <div id="consoleBox" class="console-box"></div>
-    <div class="input-row">
-      <input type="text" id="cmdInput" placeholder="Type command (e.g. say hi)..." onkeydown="if(event.key==='Enter') runInputCmd()">
-      <button class="btn" style="width:auto" onclick="runInputCmd()">Send</button>
+    <div class="card" style="padding:11px">
+      <div id="consoleBox" class="console-box">Server is offline. Tap Start to boot.</div>
+      <div class="input-row">
+        <input type="text" id="cmdInput" placeholder="Enter command (e.g. op player)..." onkeydown="if(event.key==='Enter')sendCmd()">
+        <button class="btn" onclick="sendCmd()">Send</button>
+      </div>
     </div>
   </div>
 
-  <!-- 2. FILES -->
+  <!-- 2. PRO FILE MANAGER -->
   <div id="tab-files" class="tab">
-    <div class="card" style="padding:12px">
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
-        <button class="btn btn-dark btn-sm" onclick="loadFiles('')">🏠 Root</button>
-        <input type="file" id="fileUpload" multiple style="display:none" onchange="uploadFiles()">
-        <button class="btn btn-sm" onclick="document.getElementById('fileUpload').click()">⬆ Upload</button>
-        <button class="btn btn-dark btn-sm" onclick="urlDownloadPrompt()">🔗 URL</button>
-        <button class="btn btn-dark btn-sm" onclick="bulkArchive()">🗜️ Zip</button>
-        <button class="btn btn-red btn-sm" onclick="bulkDelete()">🗑️ Del</button>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <h3 style="margin:0">📁 File Manager (<span id="curPath">/</span>)</h3>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-dark" style="padding:6px 9px" onclick="createNewItem(true)">+ Folder</button>
+          <button class="btn btn-dark" style="padding:6px 9px" onclick="createNewItem(false)">+ File</button>
+          <button class="btn btn-dark" style="padding:6px 9px" onclick="goUp()">⬆ Back</button>
+        </div>
       </div>
-      <div id="currentPath" style="font-size:0.8rem;color:var(--muted)">/</div>
-    </div>
-    <div class="card" style="padding:0;overflow:hidden">
-      <div class="file-row" style="background:var(--card2);font-weight:700">
-        <div class="file-left"><input type="checkbox" onchange="toggleAll(this.checked)"> <span>Select All</span></div>
-        <div>⋮</div>
+      <div class="input-row" style="margin-bottom:10px">
+        <input type="file" id="fileUpload">
+        <button class="btn btn-green" onclick="uploadFile()">Upload</button>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 11px;background:#090d1a;border:1px solid var(--border);border-radius:11px;margin-bottom:8px">
+        <label style="display:flex;align-items:center;gap:8px;font-size:0.82rem;font-weight:700;cursor:pointer">
+          <input type="checkbox" id="selectAllFiles" style="width:17px;height:17px;flex:none" onchange="toggleAllFiles(this.checked)"> Select All
+        </label>
+        <div id="bulkFileActions" style="display:none;gap:6px">
+          <button class="btn" style="padding:5px 9px;font-size:0.74rem" onclick="zipSelected()">📦 ZIP</button>
+          <button class="btn btn-red" style="padding:5px 9px;font-size:0.74rem" onclick="deleteSelected()">🗑️ Delete</button>
+        </div>
       </div>
       <div id="fileList"></div>
     </div>
-  </div>
 
-  <!-- 3. VERSIONS & JAVA -->
-  <div id="tab-versions" class="tab">
-    <div class="card">
-      <h3>📦 PaperMC Version Changer (All Versions)</h3>
+    <div id="fileActionModal" style="display:none;position:fixed;inset:0;background:rgba(3,6,14,0.86);backdrop-filter:blur(4px);z-index:55;padding:16px" onclick="if(event.target===this)closeModal('fileActionModal')">
+      <div style="max-width:400px;margin:18vh auto 0;background:#111827;border:1px solid var(--border);border-radius:16px;padding:16px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--border)">
+          <h3 id="actMenuTitle" style="font-size:0.95rem;margin:0;word-break:break-all">File Options</h3>
+          <button class="btn btn-dark" style="padding:4px 9px" onclick="closeModal('fileActionModal')">✕</button>
+        </div>
+        <div id="actMenuButtons" style="display:flex;flex-direction:column;gap:8px"></div>
+      </div>
+    </div>
+
+    <div class="card" id="editorCard" style="display:none">
+      <h3 id="editFileName">Edit File</h3>
+      <textarea id="fileEditor" style="width:100%;height:240px;background:#04070f;color:#fff;border:1px solid var(--border);border-radius:10px;padding:10px;font-family:monospace;font-size:0.8rem"></textarea>
       <div class="input-row">
-        <select id="mcVerSelect"><option>Loading versions...</option></select>
-      </div>
-      <button class="btn btn-green" style="width:100%" onclick="installPaper(document.getElementById('mcVerSelect').value)">⬇ Install Selected Paper Version</button>
-    </div>
-    <div class="card">
-      <h3>☕ Java Runtime Version</h3>
-      <div class="prop-grid">
-        <button class="btn btn-dark" onclick="installJava(8)">Java 8</button>
-        <button class="btn btn-dark" onclick="installJava(17)">Java 17</button>
-        <button class="btn btn-dark" onclick="installJava(21)">Java 21</button>
-        <button class="btn btn-green" onclick="installJava(25)">Java 25 (26.3)</button>
+        <button class="btn btn-green" onclick="saveFile()">💾 Save</button>
+        <button class="btn btn-dark" onclick="document.getElementById('editorCard').style.display='none'">Close</button>
       </div>
     </div>
   </div>
 
-  <!-- 4. PLUGINS -->
+  <!-- 3. PRO PLUGIN STORE -->
   <div id="tab-plugins" class="tab">
-    <div class="input-row">
-      <input type="text" id="pluginSearch" placeholder="Search Paper / Spigot plugins...">
-      <button class="btn" style="width:auto" onclick="searchPlugins()">🔍</button>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <h3 style="margin:0">🧩 Plugin Store (Modrinth + Spigot)</h3>
+        <span id="pluginSrvVerBadge" class="badge online">Server: 26.3</span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:10px">
+        <button class="btn" id="srcAllBtn" onclick="setPluginSource('all')">🌐 All (Both)</button>
+        <button class="btn btn-dark" id="srcModBtn" onclick="setPluginSource('modrinth')">🟢 Modrinth</button>
+        <button class="btn btn-dark" id="srcSpiBtn" onclick="setPluginSource('spigot')">🟠 Spigot</button>
+      </div>
+      <div class="input-row">
+        <input type="text" id="pluginQuery" placeholder="Search plugins (Essentials, LuckPerms...)" onkeydown="if(event.key==='Enter')searchPlugins(1)">
+        <button class="btn" onclick="searchPlugins(1)">Search</button>
+      </div>
+      <div id="pluginResults" style="margin-top:12px"></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
+        <button class="btn btn-dark" id="prevPluginBtn" onclick="searchPlugins(pluginPage - 1)">◀ Prev</button>
+        <span id="pluginPageLabel" style="font-size:0.82rem;color:var(--muted);font-weight:700">Page 1</span>
+        <button class="btn btn-dark" id="nextPluginBtn" onclick="searchPlugins(pluginPage + 1)">Next ▶</button>
+      </div>
     </div>
-    <div id="pluginResults"></div>
   </div>
 
-  <!-- 5. PROPERTIES -->
-  <div id="tab-properties" class="tab">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-      <h3>⚙️ Server Properties</h3>
-      <button class="btn btn-green btn-sm" onclick="saveProperties()">💾 Save All</button>
+  <div id="pluginDetailModal" style="display:none;position:fixed;inset:0;background:rgba(3,6,14,0.95);z-index:50;overflow-y:auto;padding:16px">
+    <div style="max-width:640px;margin:auto;background:#111827;border:1px solid var(--border);border-radius:16px;padding:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+        <button class="btn btn-dark" onclick="closeModal('pluginDetailModal')">⬅ Back</button>
+        <span id="detSourceBadge" class="badge online">Modrinth</span>
+      </div>
+      <div style="display:flex;gap:12px;align-items:center;margin-bottom:12px">
+        <img id="detIcon" src="" style="width:56px;height:56px;border-radius:12px;background:#090d1a;object-fit:cover">
+        <div>
+          <h2 id="detTitle" style="font-size:1.1rem;color:#fff">Plugin Name</h2>
+          <p id="detMeta" style="font-size:0.76rem;color:var(--muted);margin-top:3px"></p>
+        </div>
+      </div>
+      <button id="detDownloadBtn" class="btn btn-green" style="width:100%;margin-bottom:14px;padding:12px">⬇ Choose Version & Download</button>
+      <h4 style="font-size:0.88rem;color:#fff;margin-bottom:6px">📋 Features, Commands & Guide:</h4>
+      <div id="detBody" style="background:#04070f;border:1px solid var(--border);border-radius:10px;padding:12px;font-size:0.8rem;line-height:1.55;color:#cbd5e1;white-space:pre-wrap;max-height:360px;overflow-y:auto"></div>
     </div>
-    <div id="propGrid" class="prop-grid"></div>
   </div>
 
-  <!-- 6. BACKUPS -->
+  <div id="pluginVersionModal" style="display:none;position:fixed;inset:0;background:rgba(3,6,14,0.95);z-index:60;overflow-y:auto;padding:16px">
+    <div style="max-width:640px;margin:auto;background:#111827;border:1px solid var(--border);border-radius:16px;padding:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+        <button class="btn btn-dark" onclick="closeModal('pluginVersionModal')">⬅ Back</button>
+        <span id="verModalSrvBadge" class="badge online">Server: 26.3</span>
+      </div>
+      <h3 id="verModalTitle" style="font-size:1rem;margin-bottom:4px">Select Plugin Version</h3>
+      <p style="font-size:0.78rem;color:var(--muted);margin-bottom:12px">Tap a compatible version below to install into /plugins:</p>
+      <div id="verModalList"></div>
+    </div>
+  </div>
+
+  <!-- 4. PURE DROPDOWN PAPERMC VERSION + BUILD SELECTOR -->
+  <div id="tab-versions" class="tab">
+    <div class="paper-hero">
+      <div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span style="font-size:1.4rem">📄</span>
+          <h3 style="margin:0;font-size:1.08rem;color:#fff">PaperMC Engine</h3>
+          <span class="badge online" style="font-size:0.65rem">SELECTED</span>
+        </div>
+        <div style="font-size:0.76rem;color:#93c5fd;margin-top:4px">Official High-Performance PaperMC Builds</div>
+      </div>
+      <div style="text-align:right">
+        <div style="font-size:0.68rem;color:var(--muted);font-weight:700">INSTALLED</div>
+        <div id="activePaperBadge" style="font-weight:900;font-size:1.08rem;color:#34d399">26.3</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:12px">🎯 Choose PaperMC Version & Build</h3>
+      <label style="display:block;font-size:0.78rem;color:var(--muted);margin-bottom:6px;font-weight:700">1. Select Minecraft Version (Tap to see all):</label>
+      <select id="paperVersionSelect" style="width:100%;padding:12px;font-size:0.92rem;font-weight:700;margin-bottom:14px;border-color:var(--accent)" onchange="onPaperVerDropdownChange(this.value)">
+        <option value="26.3">Loading all versions...</option>
+      </select>
+
+      <label style="display:block;font-size:0.78rem;color:var(--muted);margin-bottom:6px;font-weight:700">2. Select Build Number:</label>
+      <select id="paperBuildSelect" style="width:100%;padding:12px;font-size:0.92rem;font-weight:700;margin-bottom:16px" onchange="updateInstallBtnText()">
+        <option value="latest">⚡ Latest Recommended Build</option>
+      </select>
+
+      <button id="megaInstallBtn" class="btn btn-green" style="width:100%;padding:13px;font-size:0.92rem" onclick="installVersion()">
+        ⬇ Install PaperMC 26.3 (Latest Build)
+      </button>
+    </div>
+  </div>
+
+  <!-- 5. PRO BACKUPS -->
   <div id="tab-backups" class="tab">
     <div class="card">
-      <h3>🔗 Smart Link Importer (MediaFire / Drive / URL)</h3>
-      <div class="input-row"><input type="text" id="backupLink" placeholder="Paste MediaFire, Drive, or .zip URL..."></div>
-      <div class="input-row"><input type="text" id="backupLinkName" placeholder="Optional name (e.g. world.zip)"></div>
-      <button class="btn" style="width:100%" onclick="importBackupLink()">Analyze & Save to Backups</button>
-    </div>
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-      <h3>💾 Saved Backups</h3>
-      <button class="btn btn-green btn-sm" onclick="createBackup()">+ Create Backup</button>
-    </div>
-    <div id="backupList" class="card" style="padding:0"></div>
-  </div>
-
-  <!-- 7. TUNNELS (PLAYIT.GG + MINEKUBE) & SETTINGS -->
-  <div id="tab-tunnels" class="tab">
-    <div class="card">
-      <h3>🚀 MineKube Connect (Option 1: Direct Auth Token)</h3>
-      <p style="font-size:0.8rem;color:var(--muted);margin-bottom:10px">Paste your MineKube Auth Token to connect directly:</p>
-      <div class="input-row"><input type="text" id="mkDirectToken" placeholder="Paste MineKube Auth Token..."></div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-        <button class="btn btn-green" onclick="connectMinekubeDirect('start')">▶ Connect Token</button>
-        <button class="btn btn-red" onclick="connectMinekubeDirect('stop')">⏹ Stop</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <h3 style="margin:0">💾 Server Backups</h3>
+        <button class="btn btn-green" onclick="createBackup()">+ Create Backup</button>
+      </div>
+      <p style="font-size:0.78rem;color:var(--muted);margin-bottom:8px">🔗 Import Backup from MediaFire or Direct ZIP Link:</p>
+      <div class="input-row"><input type="text" id="backupUrlInput" placeholder="Paste MediaFire or direct .zip link..."></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;gap:8px">
+        <label style="display:flex;align-items:center;gap:6px;font-size:0.78rem">
+          <input type="checkbox" id="backupAutoRestore" checked style="width:16px;height:16px;flex:none"> Auto-Restore after download
+        </label>
+        <button class="btn" onclick="importBackupUrl()">⬇ Download & Import</button>
+      </div>
+      <div class="input-row" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
+        <input type="file" id="backupFileUpload" accept=".zip">
+        <button class="btn btn-dark" onclick="uploadBackupFile()">Upload .zip</button>
       </div>
     </div>
-
     <div class="card">
-      <h3>🧩 MineKube Plugin Mode (Plugin .jar + config.yml)</h3>
-      <p style="font-size:0.8rem;color:var(--muted);margin-bottom:10px">Upload MineKube Connect plugin .jar & paste token—it auto-configures <b>config.yml</b>:</p>
-      <div class="input-row"><input type="file" id="mkPluginFile" accept=".jar"></div>
-      <div class="input-row"><input type="text" id="mkPluginToken" placeholder="Paste Token for config.yml..."></div>
-      <button class="btn" style="width:100%" onclick="saveMinekubePlugin()">💾 Install Plugin & Set Token</button>
+      <h3>📦 Saved Backups</h3>
+      <div id="backupList"></div>
     </div>
+  </div>
 
+  <!-- 6. PLAYERS -->
+  <div id="tab-players" class="tab">
     <div class="card">
-      <h3>🌐 Playit.gg Tunnel (Secret Key)</h3>
+      <h3>👥 Quick Player Actions</h3>
+      <div class="input-row"><input type="text" id="playerName" placeholder="Minecraft Username"></div>
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px">
+        <button class="btn btn-green" onclick="playerCmd('op')">OP</button>
+        <button class="btn btn-dark" onclick="playerCmd('deop')">De-OP</button>
+        <button class="btn btn-red" onclick="playerCmd('ban')">Ban</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 7. ATERNOS BOX-BY-BOX SERVER PROPERTIES -->
+  <div id="tab-props" class="tab">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <h3 style="margin:0">⚙️ Server Properties</h3>
+        <button class="btn btn-green" onclick="saveProperties()">💾 Save All</button>
+      </div>
+      <div class="input-row" style="margin-bottom:12px">
+        <input type="text" id="propSearchInput" placeholder="🔍 Filter properties (online, pvp, flight, nether)..." oninput="filterPropBoxes(this.value)">
+      </div>
+      <div id="aternosPropsGrid" class="props-grid"></div>
+    </div>
+  </div>
+
+  <!-- 8. TUNNELS (PLAYIT.GG + MINEKUBE) -->
+  <div id="tab-tunnels" class="tab">
+    <div class="card">
+      <h3>🌐 1. Playit.gg Tunnel (Public IP / Secret Key)</h3>
       <div class="input-row"><input type="text" id="playitKeyInput" placeholder="Paste Playit.gg Secret Key..."></div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">
         <button class="btn btn-green" onclick="controlPlayit('start')">▶ Connect Playit</button>
         <button class="btn btn-red" onclick="controlPlayit('stop')">⏹ Stop</button>
       </div>
     </div>
-
+    <div class="card">
+      <h3>🚀 2. MineKube Connect (One-Click Plugin + Endpoint)</h3>
+      <button class="btn btn-green" style="width:100%;margin-bottom:12px" onclick="autoInstallMinekube()">⬇ Auto-Install MineKube Connect Plugin</button>
+      <div class="input-row"><input type="text" id="mkEndpoint" value="minxsmp" placeholder="Endpoint Name (e.g. minxsmp)"></div>
+      <div class="input-row"><input type="text" id="mkTokenInput" placeholder="Paste MineKube Token (if given)..."></div>
+      <button class="btn" style="width:100%;margin-top:8px" onclick="saveMkConfig()">💾 Save Endpoint & Token to config.yml</button>
+    </div>
     <div class="card">
       <h3>📡 Live Tunnel Logs</h3>
-      <div id="tunnelBox" class="console-box" style="height:140px"></div>
+      <div id="tunnelBox" class="console-box" style="height:130px"></div>
     </div>
-
     <div class="card">
-      <h3>🛠️ RAM Settings</h3>
-      <div class="input-row"><input type="text" id="setRam" value="3072M" placeholder="e.g. 3072M or 4096M"></div>
-      <button class="btn btn-green" style="width:100%" onclick="saveSettings()">Save RAM</button>
+      <h3>🛠️ Server RAM Settings</h3>
+      <div class="input-row"><input type="text" id="setRam" value="6600M" placeholder="e.g. 6600M"></div>
+      <button class="btn btn-dark" style="width:100%;margin-top:8px" onclick="saveSettings()">Save RAM</button>
     </div>
   </div>
 </main>
 
-<!-- MOBILE BOTTOM NAVIGATION -->
-<nav class="bottom-nav">
-  <button class="active" onclick="showTab('console', this)"><span class="ico">💻</span>Console</button>
-  <button onclick="showTab('files', this)"><span class="ico">📁</span>Files</button>
-  <button onclick="showTab('versions', this)"><span class="ico">📦</span>Version</button>
-  <button onclick="showTab('plugins', this)"><span class="ico">🧩</span>Plugins</button>
-  <button onclick="showTab('properties', this)"><span class="ico">⚙️</span>Props</button>
-  <button onclick="showTab('backups', this)"><span class="ico">💾</span>Backup</button>
-  <button onclick="showTab('tunnels', this)"><span class="ico">🌐</span>Tunnel</button>
-</nav>
-
-<!-- PLUGIN MODAL -->
-<div id="pluginModal" class="modal">
-  <div class="modal-sheet">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-      <h3 id="modalTitle">Select Version</h3>
-      <button class="btn btn-red btn-sm" onclick="document.getElementById('pluginModal').classList.remove('show')">✕</button>
-    </div>
-    <div id="modalVersions"></div>
-  </div>
-</div>
-
-<!-- EDITOR MODAL -->
-<div id="editorModal" class="modal">
-  <div class="modal-sheet">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-      <h3 id="editorTitle">Edit File</h3>
-      <div>
-        <button class="btn btn-green btn-sm" onclick="saveEditedFile()">Save</button>
-        <button class="btn btn-red btn-sm" onclick="document.getElementById('editorModal').classList.remove('show')">✕</button>
-      </div>
-    </div>
-    <textarea id="editorText" style="height:320px;font-family:monospace"></textarea>
-  </div>
-</div>
-
 <script>
-let curDir = "", editingFile = "", initDone = false;
-function showTab(name, btn) {
-  document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
-  document.querySelectorAll("nav.bottom-nav button").forEach(b => b.classList.remove("active"));
-  document.getElementById("tab-" + name).classList.add("active");
-  btn.classList.add("active");
-  if (name === "files") loadFiles(curDir);
-  if (name === "versions") loadPaperVersions();
-  if (name === "properties") loadProperties();
-  if (name === "backups") loadBackups();
+let currentDir = "", editingFile = "", pluginPage = 1, pluginSource = "all";
+let selectedPaperVer = "26.3", activePaperVer = "26.3";
+
+function toggleDrawer(force) {
+  const d = document.getElementById("leftDrawer");
+  const b = document.getElementById("drawerBackdrop");
+  const open = force !== undefined ? force : !d.classList.contains("open");
+  d.classList.toggle("open", open);
+  b.classList.toggle("open", open);
 }
 
-async function pollStatus() {
+function switchTab(id, el) {
+  document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+  document.querySelectorAll(".drawer-item").forEach(b => b.classList.remove("active"));
+  document.getElementById("tab-" + id).classList.add("active");
+  if (el) el.classList.add("active");
+  toggleDrawer(false);
+}
+
+function closeModal(id) {
+  document.getElementById(id).style.display = "none";
+}
+
+async function refreshStatus() {
   try {
     const r = await (await fetch("/api/status")).json();
-    const sb = document.getElementById("statusBadge");
-    sb.textContent = r.status; sb.className = "pill " + r.status;
-    document.getElementById("playerBadge").textContent = `👥 ${r.players.length}`;
-    document.getElementById("verBadge").textContent = r.config.mcVersion;
-    if (!initDone) {
-      document.getElementById("setRam").value = r.config.ram || "3072M";
-      document.getElementById("playitKeyInput").value = r.config.playitKey || "";
-      document.getElementById("mkDirectToken").value = r.config.minekubeToken || "";
-      document.getElementById("mkPluginToken").value = r.config.minekubeToken || "";
-      initDone = true;
-    }
-    const box = document.getElementById("consoleBox");
-    box.innerHTML = r.logs.map(l => `<div>${l.replace(/</g,"&lt;")}</div>`).join("");
-    box.scrollTop = box.scrollHeight;
-    const tbox = document.getElementById("tunnelBox");
-    if (tbox && r.tunnelLogs) {
-      tbox.innerHTML = r.tunnelLogs.map(l => `<div>${l.replace(/</g,"&lt;")}</div>`).join("");
-      tbox.scrollTop = tbox.scrollHeight;
-    }
+    const badge = document.getElementById("statusBadge");
+    badge.textContent = r.online ? "ONLINE" : "OFFLINE";
+    badge.className = "badge " + (r.online ? "online" : "offline");
+    document.getElementById("verLabel").textContent = r.config.mcVersion || "26.3";
+    const cBox = document.getElementById("consoleBox");
+    cBox.textContent = r.logs.join("\n") || "Server is offline. Tap Start to boot.";
+    cBox.scrollTop = cBox.scrollHeight;
+    const tBox = document.getElementById("tunnelBox");
+    tBox.textContent = r.tunnelLogs.join("\n") || "No tunnel activity yet.";
+    tBox.scrollTop = tBox.scrollHeight;
   } catch (e) {}
 }
-setInterval(pollStatus, 2000); pollStatus();
+setInterval(refreshStatus, 2000);
+refreshStatus();
 
 async function power(action) {
-  const r = await (await fetch("/api/power", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({action}) })).json();
+  const r = await (await fetch("/api/power", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ action }) })).json();
   if (r.error) alert(r.error);
+  refreshStatus();
 }
-const sendCmd = cmd => fetch("/api/command", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({cmd}) });
-function runInputCmd() {
+async function sendCmd() {
   const inp = document.getElementById("cmdInput");
-  if (inp.value.trim()) { sendCmd(inp.value.trim()); inp.value = ""; }
+  if (!inp.value.trim()) return;
+  await fetch("/api/command", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ cmd: inp.value }) });
+  inp.value = ""; refreshStatus();
 }
-function quickOp() {
-  const p = prompt("Enter Player Username for OP:");
-  if (p) sendCmd("op " + p);
+async function playerCmd(type) {
+  const p = document.getElementById("playerName").value.trim();
+  if (!p) return alert("Enter player name");
+  await fetch("/api/command", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ cmd: `${type} ${p}` }) });
+  alert(`Sent /${type} ${p}`);
 }
-
-async function loadPaperVersions() {
-  const sel = document.getElementById("mcVerSelect");
-  const r = await (await fetch("/api/versions/list")).json();
-  if (r.versions) sel.innerHTML = r.versions.map(v => `<option value="${v}">Paper ${v}</option>`).join("");
-}
-
-async function connectMinekubeDirect(action) {
-  const token = document.getElementById("mkDirectToken").value;
-  const r = await (await fetch("/api/tunnel/minekube-direct", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ action, token }) })).json();
-  if (r.error) alert(r.error);
-}
-
-async function saveMinekubePlugin() {
-  const fd = new FormData();
-  const fileInp = document.getElementById("mkPluginFile");
-  if (fileInp.files[0]) fd.append("pluginJar", fileInp.files[0]);
-  fd.append("token", document.getElementById("mkPluginToken").value);
-  const r = await (await fetch("/api/tunnel/minekube-plugin", { method: "POST", body: fd })).json();
-  alert(r.ok ? "MineKube Plugin & config.yml Token Saved!" : r.error);
-}
-
 async function controlPlayit(action) {
-  const secretKey = document.getElementById("playitKeyInput").value;
-  const r = await (await fetch("/api/tunnel/playit", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ action, secretKey }) })).json();
-  if (r.error) alert(r.error);
+  await fetch("/api/playit", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ action, secretKey: document.getElementById("playitKeyInput").value }) });
+  refreshStatus();
+}
+async function autoInstallMinekube() {
+  alert("Downloading official MineKube Connect plugin...");
+  const r = await (await fetch("/api/minekube/auto-install", { method: "POST" })).json();
+  alert(r.ok ? "✅ MinekubeConnect.jar Installed! Restart server now." : "❌ Error: " + r.error);
+}
+async function saveMkConfig() {
+  const r = await (await fetch("/api/minekube/save-config", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ endpoint: document.getElementById("mkEndpoint").value, token: document.getElementById("mkTokenInput").value }) })).json();
+  alert(r.ok ? "✅ Endpoint & Token saved in config.yml! Restart server." : "❌ Error: " + r.error);
 }
 
+// FILES
 async function loadFiles(p) {
-  curDir = p;
-  document.getElementById("currentPath").textContent = "/" + p;
-  const r = await (await fetch("/api/files?path=" + encodeURIComponent(p))).json();
-  let html = p ? `<div class="file-row"><div class="file-left" onclick="loadFiles('${p.split('/').slice(0,-1).join('/')}')">⬅️ .. (Back)</div></div>` : "";
-  r.items.forEach((it, idx) => {
-    const full = p ? `${p}/${it.name}` : it.name;
-    html += `<div class="file-row">
-      <div class="file-left">
-        <input type="checkbox" class="fcheck" value="${full}">
-        <span class="file-name" onclick="${it.isDir ? `loadFiles('${full}')` : `editFile('${full}')`}">${it.isDir ? "📁" : "📄"} ${it.name}</span>
-      </div>
-      <div class="dots">
-        <button class="btn btn-dark btn-sm" onclick="toggleDrop(${idx})">⋮</button>
-        <div id="drop-${idx}" class="drop">
-          <button onclick="renameFile('${full}')">✏️ Rename</button>
-          ${!it.isDir ? `<button onclick="window.open('/api/files/download?path=${encodeURIComponent(full)}')">⬇ Download</button>` : ""}
-          ${it.name.endsWith(".zip") ? `<button onclick="extractFile('${full}')">📂 Extract</button>` : ""}
-          <button onclick="archiveOne('${full}')">🗜️ Archive</button>
-          <button style="color:var(--red)" onclick="deleteItems(['${full}'])">🗑️ Delete</button>
-        </div>
-      </div>
-    </div>`;
+  currentDir = p;
+  document.getElementById("curPath").textContent = "/" + p;
+  document.getElementById("selectAllFiles").checked = false;
+  document.getElementById("bulkFileActions").style.display = "none";
+  const list = await (await fetch("/api/files?path=" + encodeURIComponent(p))).json();
+  const box = document.getElementById("fileList");
+  box.innerHTML = "";
+  list.forEach(item => {
+    const full = p ? `${p}/${item.name}` : item.name;
+    const safeFull = full.replace(/'/g, "\\'");
+    const safeName = item.name.replace(/'/g, "\\'");
+    const div = document.createElement("div");
+    div.className = "list-item";
+    div.style.gap = "10px";
+    div.innerHTML = `
+      <input type="checkbox" class="file-chk" value="${full}" style="width:17px;height:17px;flex:none" onchange="updateBulkBar()">
+      <span style="flex:1;min-width:0;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" onclick="${item.isDir ? `loadFiles('${safeFull}')` : `editFile('${safeFull}')`}">
+        ${item.isDir ? "📁" : (item.name.endsWith(".zip") ? "🗜️" : "📄")} ${item.name}
+      </span>
+      <button class="btn btn-dark" style="padding:4px 10px;font-size:1rem;font-weight:900;line-height:1" onclick="openFileMenu('${safeFull}','${safeName}',${item.isDir})">⋮</button>
+    `;
+    box.appendChild(div);
   });
-  document.getElementById("fileList").innerHTML = html || "<div style='padding:16px;color:var(--muted)'>Empty folder</div>";
 }
-function toggleDrop(i) { document.querySelectorAll(".drop").forEach(d => d.classList.remove("show")); document.getElementById("drop-" + i).classList.toggle("show"); }
-function toggleAll(chk) { document.querySelectorAll(".fcheck").forEach(c => c.checked = chk); }
-const getSelected = () => [...document.querySelectorAll(".fcheck:checked")].map(c => c.value);
-
-async function uploadFiles() {
-  const fd = new FormData();
-  fd.append("path", curDir);
-  for (const f of document.getElementById("fileUpload").files) fd.append("files", f);
-  await fetch("/api/files/upload", { method: "POST", body: fd });
-  loadFiles(curDir);
+function toggleAllFiles(checked) { document.querySelectorAll(".file-chk").forEach(c => c.checked = checked); updateBulkBar(); }
+function getSelectedPaths() { return Array.from(document.querySelectorAll(".file-chk:checked")).map(c => c.value); }
+function updateBulkBar() { document.getElementById("bulkFileActions").style.display = getSelectedPaths().length ? "flex" : "none"; }
+function openFileMenu(fullPath, name, isDir) {
+  document.getElementById("actMenuTitle").textContent = (isDir ? "📁 " : "📄 ") + name;
+  const sp = fullPath.replace(/'/g, "\\'"), sn = name.replace(/'/g, "\\'");
+  let btns = `<button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');renameItem('${sp}','${sn}')">✏️ Rename</button>
+              <button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');zipSingle('${sp}')">📦 Archive (ZIP)</button>`;
+  if (!isDir && name.toLowerCase().endsWith(".zip")) btns += `<button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');extractZip('${sp}')">📂 Extract (Unzip)</button>`;
+  if (!isDir) btns += `<button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');window.location.href='/api/files/download?path='+encodeURIComponent('${sp}')">📥 Download</button>`;
+  btns += `<button class="btn btn-red" style="text-align:left;margin-top:4px" onclick="closeModal('fileActionModal');delFile('${sp}')">🗑️ Delete</button>`;
+  document.getElementById("actMenuButtons").innerHTML = btns;
+  document.getElementById("fileActionModal").style.display = "block";
 }
-async function urlDownloadPrompt() {
-  const url = prompt("Direct Download URL:");
-  if (!url) return;
-  await fetch("/api/files/url-download", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ url, dir: curDir }) });
-  loadFiles(curDir);
+async function createNewItem(isDir) {
+  const name = prompt(isDir ? "New folder name:" : "New file name:");
+  if (!name || !name.trim()) return;
+  const target = currentDir ? `${currentDir}/${name.trim()}` : name.trim();
+  await fetch(isDir ? "/api/files/mkdir" : "/api/files/save", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ path: target, content: "" }) });
+  loadFiles(currentDir);
 }
-async function deleteItems(items) {
-  if (!items.length || !confirm("Delete selected?")) return;
-  await fetch("/api/files/delete", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ items }) });
-  loadFiles(curDir);
+async function renameItem(oldPath, oldName) {
+  const newName = prompt("Enter new name:", oldName);
+  if (!newName || !newName.trim() || newName === oldName) return;
+  await fetch("/api/files/rename", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ oldPath, newName: newName.trim() }) });
+  loadFiles(currentDir);
 }
-const bulkDelete = () => deleteItems(getSelected());
-async function bulkArchive() {
-  const items = getSelected(); if (!items.length) return alert("Select files first!");
-  await fetch("/api/files/archive", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ items, dir: curDir }) });
-  loadFiles(curDir);
+async function zipSingle(p) {
+  const r = await (await fetch("/api/files/zip", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ paths: [p], currentDir }) })).json();
+  alert(r.ok ? "📦 Created " + r.zipName : "❌ " + r.error); loadFiles(currentDir);
 }
-const archiveOne = (item) => fetch("/api/files/archive", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ items: [item], dir: curDir }) }).then(() => loadFiles(curDir));
-const extractFile = (p) => fetch("/api/files/extract", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ path: p }) }).then(() => loadFiles(curDir));
-async function renameFile(oldPath) {
-  const newName = prompt("New name:", oldPath.split("/").pop());
-  if (!newName) return;
-  const parts = oldPath.split("/"); parts[parts.length - 1] = newName;
-  await fetch("/api/files/rename", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ oldPath, newPath: parts.join("/") }) });
-  loadFiles(curDir);
+async function zipSelected() {
+  const paths = getSelectedPaths(); if (!paths.length) return;
+  const r = await (await fetch("/api/files/zip", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ paths, currentDir }) })).json();
+  alert(r.ok ? "📦 Created " + r.zipName : "❌ " + r.error); loadFiles(currentDir);
 }
+async function extractZip(p) {
+  const r = await (await fetch("/api/files/extract", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ path: p }) })).json();
+  alert(r.ok ? "📂 Extracted!" : "❌ " + r.error); loadFiles(currentDir);
+}
+async function deleteSelected() {
+  const paths = getSelectedPaths(); if (!paths.length || !confirm(`Delete ${paths.length} selected items?`)) return;
+  await fetch("/api/files/delete", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ paths }) });
+  loadFiles(currentDir);
+}
+function goUp() { if (!currentDir) return; const parts = currentDir.split("/"); parts.pop(); loadFiles(parts.join("/")); }
 async function editFile(p) {
-  editingFile = p;
-  const r = await (await fetch("/api/files/read?path=" + encodeURIComponent(p))).json();
-  document.getElementById("editorTitle").textContent = p;
-  document.getElementById("editorText").value = r.content;
-  document.getElementById("editorModal").classList.add("show");
+  editingFile = p; const r = await (await fetch("/api/files/read?path=" + encodeURIComponent(p))).json();
+  document.getElementById("editFileName").textContent = p; document.getElementById("fileEditor").value = r.content;
+  document.getElementById("editorCard").style.display = "block";
 }
-const saveEditedFile = () => fetch("/api/files/write", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ path: editingFile, content: document.getElementById("editorText").value }) }).then(() => document.getElementById("editorModal").classList.remove("show"));
-
-const installJava = v => { alert(`Installing Java ${v}...`); fetch("/api/java/install", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ javaVer: v }) }).then(r=>r.json()).then(d=>alert(d.ok?"Done!":d.error)); };
-const installPaper = v => { alert(`Installing Paper ${v}...`); fetch("/api/version/install", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ version: v }) }).then(r=>r.json()).then(d=>alert(d.ok?"Installed!":d.error)); };
-
-async function searchPlugins() {
-  const q = document.getElementById("pluginSearch").value;
-  const hits = await (await fetch("/api/plugins/search?q=" + encodeURIComponent(q))).json();
-  document.getElementById("pluginResults").innerHTML = hits.map(h => `
-    <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px">
-      <div><h4>${h.title}</h4><p style="color:var(--muted);font-size:0.8rem">${h.description}</p></div>
-      <button class="btn btn-sm" onclick="openPluginVersions('${h.project_id}', '${h.title.replace(/'/g,"")}')">Versions</button>
-    </div>`).join("");
+async function saveFile() { await fetch("/api/files/save", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ path: editingFile, content: document.getElementById("fileEditor").value }) }); alert("Saved!"); }
+async function uploadFile() {
+  const f = document.getElementById("fileUpload").files[0]; if (!f) return;
+  const fd = new FormData(); fd.append("file", f); fd.append("path", currentDir);
+  await fetch("/api/files/upload", { method: "POST", body: fd }); loadFiles(currentDir);
 }
-async function openPluginVersions(id, title) {
-  document.getElementById("modalTitle").textContent = title;
-  document.getElementById("modalVersions").innerHTML = "Loading...";
-  document.getElementById("pluginModal").classList.add("show");
-  const vers = await (await fetch("/api/plugins/versions/" + id)).json();
-  document.getElementById("modalVersions").innerHTML = vers.map(v => `
-    <div class="file-row">
-      <div><strong>${v.version_number}</strong><br><span style="color:${v.compatible?'var(--green)':'var(--red)'};font-size:0.8rem">${v.compatible?'✅ Compatible':'❌ Incompatible'}</span></div>
-      <button class="btn btn-sm ${v.compatible?'btn-green':'btn-dark'}" onclick="installPlugin('${v.file.url}', '${v.file.filename}')">Install</button>
-    </div>`).join("");
-}
-const installPlugin = (url, filename) => fetch("/api/plugins/install", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ url, filename }) }).then(() => { alert("Installed!"); document.getElementById("pluginModal").classList.remove("show"); });
+async function delFile(p) { if (!confirm("Delete " + p + "?")) return; await fetch("/api/files/delete", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ path: p }) }); loadFiles(currentDir); }
 
-async function loadProperties() {
-  const props = await (await fetch("/api/properties")).json();
-  document.getElementById("propGrid").innerHTML = Object.entries(props).map(([k, v]) => {
-    const isBool = v === "true" || v === "false";
-    return `<div class="prop-box"><label>${k}</label>${isBool ? `<select class="prop-inp" data-key="${k}"><option value="true" ${v==="true"?"selected":""}>True</option><option value="false" ${v==="false"?"selected":""}>False</option></select>` : `<input type="text" class="prop-inp" data-key="${k}" value="${v}">`}</div>`;
+// PLUGINS
+function setPluginSource(src) {
+  pluginSource = src;
+  document.getElementById("srcAllBtn").className = src === "all" ? "btn" : "btn btn-dark";
+  document.getElementById("srcModBtn").className = src === "modrinth" ? "btn" : "btn btn-dark";
+  document.getElementById("srcSpiBtn").className = src === "spigot" ? "btn" : "btn btn-dark";
+  searchPlugins(1);
+}
+async function searchPlugins(page = 1) {
+  if (page < 1) page = 1; pluginPage = page;
+  const q = document.getElementById("pluginQuery").value;
+  const box = document.getElementById("pluginResults");
+  box.innerHTML = "<p style='font-size:0.82rem;color:var(--muted);text-align:center;padding:16px'>Loading plugins...</p>";
+  const data = await (await fetch("/api/plugins/search", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ query: q, source: pluginSource, page }) })).json();
+  const hits = data.hits || [];
+  document.getElementById("pluginSrvVerBadge").textContent = "Server: " + (data.srvVer || "26.3");
+  document.getElementById("pluginPageLabel").textContent = "Page " + pluginPage;
+  document.getElementById("prevPluginBtn").disabled = pluginPage <= 1;
+  document.getElementById("nextPluginBtn").disabled = hits.length === 0;
+  box.innerHTML = hits.map(h => {
+    const compatBadge = h.compatible ? '<span class="badge online" style="font-size:0.66rem">✅ Compatible</span>' : '<span class="badge offline" style="font-size:0.66rem">⚠️ Check Version</span>';
+    const srcTag = h.source === "modrinth" ? "🟢 Modrinth" : "🟠 Spigot";
+    const versPreview = (h.versions || []).slice(-3).join(", ") || "Universal";
+    const safeTitle = h.title.replace(/'/g, "\\'");
+    return `<div class="list-item" style="gap:10px;align-items:flex-start;padding:12px 6px">
+      <img src="${h.icon}" onerror="this.src='https://cdn.modrinth.com/assets/unknown_server.png'" style="width:46px;height:46px;border-radius:10px;background:#090d1a;object-fit:cover;flex-shrink:0;cursor:pointer" onclick="openPluginDetails('${h.source}','${h.id}')">
+      <div style="flex:1;min-width:0;cursor:pointer" onclick="openPluginDetails('${h.source}','${h.id}')">
+        <div style="font-weight:700;color:#fff;font-size:0.9rem">${h.title}</div>
+        <div style="font-size:0.74rem;color:var(--muted);margin:2px 0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${h.description}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin-top:4px">${compatBadge}<span style="font-size:0.68rem;color:#93c5fd">${srcTag} • MC: ${versPreview}</span></div>
+      </div>
+      <button class="btn btn-green" style="padding:7px 11px;font-size:0.76rem;flex-shrink:0" onclick="openVersionSelector('${h.source}','${h.id}','${safeTitle}')">⬇ Download</button>
+    </div>`;
+  }).join("") || "<p style='font-size:0.82rem;color:var(--muted);text-align:center'>No plugins found.</p>";
+}
+async function openPluginDetails(source, id) {
+  document.getElementById("pluginDetailModal").style.display = "block";
+  document.getElementById("detTitle").textContent = "Loading...";
+  document.getElementById("detBody").textContent = "Fetching details...";
+  const d = await (await fetch(`/api/plugins/details?source=${source}&id=${id}`)).json();
+  document.getElementById("detIcon").src = d.icon;
+  document.getElementById("detTitle").textContent = d.title;
+  document.getElementById("detSourceBadge").textContent = d.source;
+  document.getElementById("detMeta").textContent = `Downloads: ${(d.downloads || 0).toLocaleString()} • Versions: ${(d.versions || []).slice(-5).join(", ") || "All"}`;
+  document.getElementById("detBody").textContent = d.body;
+  document.getElementById("detDownloadBtn").onclick = () => { closeModal("pluginDetailModal"); openVersionSelector(source, id, d.title); };
+}
+async function openVersionSelector(source, id, title) {
+  document.getElementById("pluginVersionModal").style.display = "block";
+  document.getElementById("verModalTitle").textContent = "Versions: " + title;
+  const listBox = document.getElementById("verModalList");
+  listBox.innerHTML = "<p style='font-size:0.82rem;color:var(--muted);padding:12px'>Fetching versions...</p>";
+  const data = await (await fetch(`/api/plugins/versions?source=${source}&id=${id}`)).json();
+  document.getElementById("verModalSrvBadge").textContent = "Server: " + data.srvVer;
+  listBox.innerHTML = (data.versions || []).map(v => {
+    const badge = v.compatible ? '<span class="badge online" style="font-size:0.66rem">✅ Compatible</span>' : '<span class="badge offline" style="font-size:0.66rem">⚠️ Incompatible</span>';
+    const mcList = (v.gameVersions || []).slice(-4).join(", ") || "Any";
+    return `<div class="list-item" style="gap:8px"><div style="flex:1;min-width:0"><div style="font-weight:700;color:#fff;font-size:0.84rem">${v.name}</div><div style="margin-top:3px">${badge} <span style="font-size:0.7rem;color:var(--muted)">MC: ${mcList}</span></div></div><button class="btn btn-green" style="padding:6px 10px;font-size:0.75rem" onclick="installSpecificVersion('${v.downloadUrl}','${v.filename}')">Install</button></div>`;
+  }).join("") || "<p style='color:var(--muted)'>No versions found.</p>";
+}
+async function installSpecificVersion(downloadUrl, filename) {
+  alert("Downloading " + filename + "...");
+  const r = await (await fetch("/api/plugins/install", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ downloadUrl, filename }) })).json();
+  if (r.ok) { alert("✅ Installed " + r.filename + "!"); closeModal("pluginVersionModal"); } else alert("❌ " + r.error);
+}
+
+// PURE DROPDOWN PAPERMC VERSION & BUILD
+async function loadPaperVersions() {
+  const verSel = document.getElementById("paperVersionSelect");
+  verSel.innerHTML = '<option value="">Loading all PaperMC versions...</option>';
+  const data = await (await fetch("/api/paper/versions")).json();
+  if (data.error) return alert(data.error);
+  activePaperVer = data.current || "26.3";
+  selectedPaperVer = activePaperVer;
+  document.getElementById("activePaperBadge").textContent = activePaperVer;
+  verSel.innerHTML = (data.versions || []).map(v => {
+    const tag = v === activePaperVer ? " (Currently Installed)" : "";
+    return `<option value="${v}" ${v === selectedPaperVer ? "selected" : ""}>PaperMC ${v}${tag}</option>`;
   }).join("");
+  await onPaperVerDropdownChange(selectedPaperVer);
 }
-function saveProperties() {
-  const body = {};
-  document.querySelectorAll(".prop-inp").forEach(el => body[el.dataset.key] = el.value);
-  fetch("/api/properties", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body) }).then(() => alert("Saved!"));
+async function onPaperVerDropdownChange(ver) {
+  if (!ver) return;
+  selectedPaperVer = ver;
+  const bSel = document.getElementById("paperBuildSelect");
+  bSel.innerHTML = '<option value="latest">Loading builds...</option>';
+  updateInstallBtnText();
+  try {
+    const bData = await (await fetch("/api/paper/builds/" + encodeURIComponent(ver))).json();
+    const builds = bData.builds || [];
+    bSel.innerHTML = builds.length
+      ? builds.map((b, i) => i === 0 ? `<option value="${b}">Build #${b} (Latest Recommended)</option>` : `<option value="${b}">Build #${b}</option>`).join("")
+      : '<option value="latest">⚡ Latest Build</option>';
+  } catch (e) { bSel.innerHTML = '<option value="latest">⚡ Latest Build</option>'; }
+  updateInstallBtnText();
+}
+function updateInstallBtnText() {
+  const bVal = document.getElementById("paperBuildSelect").value || "latest";
+  const bLabel = bVal === "latest" ? "Latest Build" : "Build #" + bVal;
+  document.getElementById("megaInstallBtn").textContent = `⬇ Install PaperMC ${selectedPaperVer} (${bLabel})`;
+}
+async function installVersion() {
+  const build = document.getElementById("paperBuildSelect").value || "latest";
+  const btn = document.getElementById("megaInstallBtn");
+  btn.disabled = true; btn.textContent = `⏳ Downloading PaperMC ${selectedPaperVer}...`;
+  const r = await (await fetch("/api/version/install", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ version: selectedPaperVer, build }) })).json();
+  btn.disabled = false; updateInstallBtnText();
+  if (r.ok) { alert(`✅ PaperMC ${r.version} (Build #${r.build}) Installed!`); loadPaperVersions(); refreshStatus(); }
+  else alert("❌ " + r.error);
 }
 
+// BACKUPS
 async function loadBackups() {
   const list = await (await fetch("/api/backups")).json();
   document.getElementById("backupList").innerHTML = list.map(b => `
-    <div class="file-row">
-      <div>📦 <b>${b.name}</b> <small style="color:var(--muted)">(${(b.size/1048576).toFixed(1)}MB)</small></div>
-      <div style="display:flex;gap:6px">
-        <button class="btn btn-green btn-sm" onclick="restoreBackup('${b.name}')">Restore</button>
-        <button class="btn btn-red btn-sm" onclick="deleteBackup('${b.name}')">🗑️</button>
+    <div class="list-item" style="gap:6px">
+      <div style="flex:1;min-width:0">
+        <div style="font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${b.name}</div>
+        <div style="font-size:0.72rem;color:var(--muted)">${b.sizeMB} MB</div>
       </div>
-    </div>`).join("") || "<div style='padding:14px;color:var(--muted)'>No backups yet</div>";
+      <button class="btn btn-green" style="padding:5px 8px;font-size:0.72rem" onclick="restoreBackup('${b.name}')">Restore</button>
+      <button class="btn btn-dark" style="padding:5px 8px;font-size:0.72rem" onclick="window.location.href='/api/backups/download?name='+encodeURIComponent('${b.name}')">⬇</button>
+      <button class="btn btn-red" style="padding:5px 8px;font-size:0.72rem" onclick="deleteBackup('${b.name}')">Del</button>
+    </div>`).join("") || "<p style='font-size:0.8rem;color:var(--muted)'>No backups yet.</p>";
 }
-const createBackup = () => fetch("/api/backups/create", { method: "POST" }).then(loadBackups);
-async function importBackupLink() {
-  const url = document.getElementById("backupLink").value.trim();
-  const name = document.getElementById("backupLinkName").value.trim();
-  if (!url) return;
-  alert("Downloading backup...");
-  const r = await (await fetch("/api/backups/import-link", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ url, name }) })).json();
-  if (r.error) alert(r.error); else { document.getElementById("backupLink").value = ""; loadBackups(); }
+async function createBackup() { alert("Creating backup..."); await fetch("/api/backups/create", { method: "POST" }); loadBackups(); }
+async function importBackupUrl() {
+  const url = document.getElementById("backupUrlInput").value.trim();
+  const autoRestore = document.getElementById("backupAutoRestore").checked;
+  if (!url) return alert("Paste a MediaFire or direct .zip URL!");
+  alert("Downloading backup from URL...");
+  const r = await (await fetch("/api/backups/import-url", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ url, autoRestore }) })).json();
+  if (r.ok) { alert(r.restored ? "✅ Downloaded & Restored!" : "✅ Downloaded: " + r.name); document.getElementById("backupUrlInput").value = ""; loadBackups(); }
+  else alert("❌ " + r.error);
 }
-function restoreBackup(name) {
-  if (!confirm("Wipe old files and restore this backup?")) return;
-  fetch("/api/backups/restore", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name }) }).then(r=>r.json()).then(d=>alert(d.error||"Restored!"));
+async function uploadBackupFile() {
+  const f = document.getElementById("backupFileUpload").files[0]; if (!f) return;
+  const fd = new FormData(); fd.append("file", f);
+  await fetch("/api/backups/upload", { method: "POST", body: fd });
+  alert("✅ Uploaded!"); loadBackups();
 }
-const deleteBackup = name => fetch("/api/backups/delete", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name }) }).then(loadBackups);
-const saveSettings = () => fetch("/api/settings", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ ram: document.getElementById("setRam").value }) }).then(() => alert("Saved!"));
+async function restoreBackup(name) { if (!confirm("Restore " + name + "?")) return; await fetch("/api/backups/restore", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name }) }); alert("✅ Restored!"); }
+async function deleteBackup(name) { if (!confirm("Delete " + name + "?")) return; await fetch("/api/backups/delete", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name }) }); loadBackups(); }
+
+// ATERNOS BOX-BY-BOX SERVER PROPERTIES
+const ATERNOS_SCHEMA = [
+  { key: "motd", label: "Server MOTD", type: "text", def: "A MinxSMP Minecraft Server", wide: true },
+  { key: "online-mode", label: "Online Mode (Cracked=OFF)", type: "bool", def: "false" },
+  { key: "white-list", label: "Whitelist", type: "bool", def: "false" },
+  { key: "pvp", label: "PvP Combat", type: "bool", def: "true" },
+  { key: "allow-flight", label: "Allow Flight", type: "bool", def: "true" },
+  { key: "enable-command-block", label: "Command Blocks", type: "bool", def: "true" },
+  { key: "allow-nether", label: "Allow Nether", type: "bool", def: "true" },
+  { key: "spawn-animals", label: "Spawn Animals", type: "bool", def: "true" },
+  { key: "spawn-monsters", label: "Spawn Monsters", type: "bool", def: "true" },
+  { key: "spawn-npcs", label: "Spawn Villagers/NPCs", type: "bool", def: "true" },
+  { key: "hardcore", label: "Hardcore Mode", type: "bool", def: "false" },
+  { key: "force-gamemode", label: "Force Gamemode", type: "bool", def: "false" },
+  { key: "enforce-secure-profile", label: "Enforce Secure Profile", type: "bool", def: "false" },
+  { key: "difficulty", label: "Difficulty", type: "select", options: ["peaceful","easy","normal","hard"], def: "normal" },
+  { key: "gamemode", label: "Default Gamemode", type: "select", options: ["survival","creative","adventure","spectator"], def: "survival" },
+  { key: "max-players", label: "Slots (Max Players)", type: "number", def: "50" },
+  { key: "view-distance", label: "View Distance", type: "number", def: "8" },
+  { key: "simulation-distance", label: "Simulation Distance", type: "number", def: "6" },
+  { key: "spawn-protection", label: "Spawn Protection", type: "number", def: "0" },
+  { key: "level-seed", label: "World Seed", type: "text", def: "" },
+  { key: "level-type", label: "World Type", type: "select", options: ["minecraft:normal","minecraft:flat","minecraft:large_biomes","minecraft:amplified"], def: "minecraft:normal" },
+  { key: "resource-pack", label: "Resource Pack URL", type: "text", def: "", wide: true }
+];
+
+function renderAternosBoxes(loadedProps = {}) {
+  const grid = document.getElementById("aternosPropsGrid");
+  const allKeys = new Set(ATERNOS_SCHEMA.map(s => s.key));
+  let htmlOut = "";
+  ATERNOS_SCHEMA.forEach(item => {
+    const val = loadedProps[item.key] !== undefined ? String(loadedProps[item.key]) : item.def;
+    let control = "";
+    if (item.type === "bool") {
+      const checked = val.toLowerCase() === "true" ? "checked" : "";
+      control = `<div style="display:flex;align-items:center;justify-content:space-between"><span id="lbl_${item.key}" style="font-size:0.78rem;font-weight:800;color:${checked ? '#34d399' : '#f87171'}">${checked ? 'TRUE' : 'FALSE'}</span><label class="switch"><input type="checkbox" id="prop_${item.key}" ${checked} onchange="document.getElementById('lbl_${item.key}').textContent=this.checked?'TRUE':'FALSE';document.getElementById('lbl_${item.key}').style.color=this.checked?'#34d399':'#f87171'"><span class="slider"></span></label></div>`;
+    } else if (item.type === "select") {
+      control = `<select id="prop_${item.key}">${item.options.map(o => `<option value="${o}" ${val === o ? "selected" : ""}>${o}</option>`).join("")}</select>`;
+    } else if (item.type === "number") {
+      control = `<input type="number" id="prop_${item.key}" value="${val}">`;
+    } else {
+      control = `<input type="text" id="prop_${item.key}" value="${val.replace(/"/g, '&quot;')}">`;
+    }
+    htmlOut += `<div class="prop-box ${item.wide ? 'prop-box-wide' : ''}" data-search="${item.label.toLowerCase()} ${item.key.toLowerCase()}"><div><div class="prop-title">${item.label}</div><div class="prop-key">${item.key}</div></div>${control}</div>`;
+  });
+  Object.keys(loadedProps).forEach(k => {
+    if (!allKeys.has(k)) {
+      const v = String(loadedProps[k]);
+      const isBool = v === "true" || v === "false";
+      const ctrl = isBool
+        ? `<div style="display:flex;align-items:center;justify-content:space-between"><span id="lbl_${k}" style="font-size:0.78rem;font-weight:800;color:${v==='true'?'#34d399':'#f87171'}">${v.toUpperCase()}</span><label class="switch"><input type="checkbox" id="prop_${k}" ${v==='true'?'checked':''} onchange="document.getElementById('lbl_${k}').textContent=this.checked?'TRUE':'FALSE';document.getElementById('lbl_${k}').style.color=this.checked?'#34d399':'#f87171'"><span class="slider"></span></label></div>`
+        : `<input type="text" id="prop_${k}" value="${v.replace(/"/g, '&quot;')}">`;
+      htmlOut += `<div class="prop-box" data-search="${k.toLowerCase()}"><div><div class="prop-title">${k}</div><div class="prop-key">${k}</div></div>${ctrl}</div>`;
+    }
+  });
+  grid.innerHTML = htmlOut;
+}
+function filterPropBoxes(q) {
+  const term = q.toLowerCase().trim();
+  document.querySelectorAll("#aternosPropsGrid .prop-box").forEach(box => {
+    box.style.display = box.dataset.search.includes(term) ? "flex" : "none";
+  });
+}
+async function loadProperties() {
+  const r = await (await fetch("/api/properties")).json();
+  renderAternosBoxes(r.exists ? r.props : {});
+}
+async function saveProperties() {
+  const props = {};
+  document.querySelectorAll("#aternosPropsGrid [id^='prop_']").forEach(el => {
+    const key = el.id.replace("prop_", "");
+    props[key] = el.type === "checkbox" ? (el.checked ? "true" : "false") : el.value;
+  });
+  await fetch("/api/properties", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ props }) });
+  alert("✅ All Server Properties Saved! Restart server to apply.");
+}
+async function saveSettings() {
+  await fetch("/api/settings", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ ram: document.getElementById("setRam").value }) });
+  alert("✅ RAM Saved!");
+}
 </script>
 </body>
 </html>
 EOF_HTML
 
+# 7. Auto-Start Clean Panel on Port 8080
+pkill -f "node /data/panel/server.js" || true
+nohup node /data/panel/server.js > /data/panel/panel.log 2>&1 &
+sleep 2
+
 echo "=================================================="
-echo " ✅ MinxPanel Mobile Pro + Paper 26.3 Ready!      "
+echo " ✅ MinxPanel Mobile Pro v4.0 Premium Ready!"
 echo "=================================================="
+cat /data/panel/panel.log
