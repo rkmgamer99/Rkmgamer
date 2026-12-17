@@ -2,7 +2,7 @@
 set -e
 
 echo "=================================================="
-echo " ⚡ Installing MinxPanel Mobile Pro v5.8 Final    "
+echo " âš¡ Installing MinxPanel Mobile Pro v5.8 Final    "
 echo "=================================================="
 
 BASE_DIR="/data"
@@ -14,17 +14,17 @@ if [ -d "/data" ] && [ -w "/data" ]; then
 fi
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "[0/5] Installing Node.js v20 Binary..."
+  echo "[0/6] Installing Node.js v20 Binary..."
   curl -sL https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1 2>/dev/null || \
   (curl -sL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs)
 fi
 
-mkdir -p "$BASE_DIR/panel" "$BASE_DIR/server/plugins" "$BASE_DIR/backups" "$BASE_DIR/java" "$BASE_DIR/tunnels" /tmp/uploads
+mkdir -p "$BASE_DIR/panel" "$BASE_DIR/server/plugins" "$BASE_DIR/server/plugins_old_backup" "$BASE_DIR/backups" "$BASE_DIR/java" "$BASE_DIR/tunnels" /tmp/uploads
 
 # 1. Install Java 25 (or fallback to system Java)
 JAVA_BIN="$BASE_DIR/java/jdk25/bin/java"
 if [ ! -x "$JAVA_BIN" ]; then
-  echo "[1/5] Downloading Java 25..."
+  echo "[1/6] Downloading Java 25..."
   rm -rf "$BASE_DIR/java/"*
   curl -sL "https://download.oracle.com/java/25/latest/jdk-25_linux-x64_bin.tar.gz" -o /tmp/jdk25.tar.gz
   tar -xzf /tmp/jdk25.tar.gz -C "$BASE_DIR/java"
@@ -36,7 +36,7 @@ if [ ! -x "$JAVA_BIN" ] && command -v java >/dev/null 2>&1; then
 fi
 
 # 2. Auto-Fetch Latest PaperMC 26.3 if missing
-echo "[2/5] Checking PaperMC 26.3..."
+echo "[2/6] Checking PaperMC 26.3..."
 if [ ! -s "$BASE_DIR/server/server.jar" ]; then
   BUILD=$(curl -s "https://api.papermc.io/v2/projects/paper/versions/26.3" | grep -o '"builds":\[[^]]*\]' | grep -o '[0-9]*' | tail -1)
   if [ -n "$BUILD" ]; then
@@ -46,7 +46,7 @@ fi
 echo "eula=true" > "$BASE_DIR/server/eula.txt"
 
 # 3. Install Panel Dependencies
-echo "[3/5] Installing Panel Packages..."
+echo "[3/6] Installing Panel Packages..."
 cd "$BASE_DIR/panel"
 cat << 'EOF_PKG' > "$BASE_DIR/panel/package.json"
 {
@@ -76,7 +76,7 @@ EOF_CFG
 fi
 
 # 5. Write Backend (server.js)
-echo "[4/5] Writing MinxPanel v5.8 Backend..."
+echo "[4/6] Writing MinxPanel v5.8 Backend (with Safe Plugin Updater & Paper 26.3 fixes)..."
 cat << 'EOF_SRV' > "$BASE_DIR/panel/server.js"
 const express = require("express");
 const fs = require("fs");
@@ -92,12 +92,16 @@ app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 const PANEL_DIR = __dirname;
 const BASE_DIR = path.dirname(PANEL_DIR);
 const SERVER_DIR = path.join(BASE_DIR, "server");
+const PLUGINS_DIR = path.join(SERVER_DIR, "plugins");
+const PLUGINS_OLD_BACKUP_DIR = path.join(SERVER_DIR, "plugins_old_backup");
 const BACKUP_DIR = path.join(BASE_DIR, "backups");
 const TUNNEL_DIR = path.join(BASE_DIR, "tunnels");
 const CONFIG_FILE = path.join(PANEL_DIR, "config.json");
 const upload = multer({ dest: "/tmp/uploads" });
 
 fs.mkdirSync(SERVER_DIR, { recursive: true });
+fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+fs.mkdirSync(PLUGINS_OLD_BACKUP_DIR, { recursive: true });
 fs.mkdirSync(BACKUP_DIR, { recursive: true });
 fs.mkdirSync(TUNNEL_DIR, { recursive: true });
 
@@ -142,6 +146,38 @@ function syncVersion(ver) {
   if (!ver) return;
   const cfg = getConfig();
   if (cfg.mcVersion !== ver) { cfg.mcVersion = ver; saveConfig(cfg); }
+}
+
+function checkWorldSettingsSafety() {
+  try {
+    const worldDir = path.join(SERVER_DIR, "world");
+    const targetDat = path.join(worldDir, "world_gen_settings.dat");
+    if (fs.existsSync(worldDir) && !fs.existsSync(targetDat)) {
+      const candidates = [
+        path.join(BACKUP_DIR, "world_gen_settings.dat"),
+        path.join(SERVER_DIR, "world_nether", "world_gen_settings.dat"),
+        path.join(SERVER_DIR, "world_the_end", "world_gen_settings.dat")
+      ];
+      for (const c of candidates) {
+        if (fs.existsSync(c)) {
+          fs.copyFileSync(c, targetDat);
+          addLog(`[MinxPanel] Restored missing world_gen_settings.dat safely from ${path.basename(path.dirname(c))}`);
+          break;
+        }
+      }
+    }
+  } catch (e) {}
+}
+
+function checkTabJarPresence() {
+  try {
+    const files = fs.readdirSync(PLUGINS_DIR);
+    const hasTabFolder = files.includes("TAB") && fs.statSync(path.join(PLUGINS_DIR, "TAB")).isDirectory();
+    const hasTabJar = files.some(f => f.toLowerCase().endsWith(".jar") && /^tab([-_.]|$)/i.test(f));
+    if (hasTabFolder && !hasTabJar) {
+      addLog("[MinxPanel WARNING] plugins/TAB folder exists, but TAB .jar is missing! Use Plugin Store -> Safe Update Core Plugins to restore.");
+    }
+  } catch (e) {}
 }
 
 async function downloadFile(url, dest) {
@@ -213,6 +249,8 @@ app.post("/api/power", (req, res) => {
     }
 
     fs.writeFileSync(path.join(SERVER_DIR, "eula.txt"), "eula=true\n");
+    checkWorldSettingsSafety();
+    checkTabJarPresence();
 
     ["world", "world_nether", "world_the_end"].forEach(w => {
       const lockFile = path.join(SERVER_DIR, w, "session.lock");
@@ -243,8 +281,10 @@ app.post("/api/power", (req, res) => {
       "-Xms256M",
       `-Xmx${cleanRam}M`,
       "-XX:+UseG1GC",
+      "-XX:+ParallelRefProcEnabled",
       "-XX:-FlightRecorder",
       "-Dspark.disable=true",
+      "-DPaper.IgnoreJavaVersion=true",
       "-jar",
       "server.jar",
       "nogui"
@@ -347,9 +387,8 @@ app.post("/api/playit", async (req, res) => {
 });
 
 app.post("/api/minekube/auto-install", async (req, res) => {
-  const pluginsDir = path.join(SERVER_DIR, "plugins");
-  fs.mkdirSync(pluginsDir, { recursive: true });
-  const destJar = path.join(pluginsDir, "connect-spigot.jar");
+  fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+  const destJar = path.join(PLUGINS_DIR, "connect-spigot.jar");
 
   try {
     const gr = await fetch("https://api.github.com/repos/minekube/connect-java/releases/latest", { headers: { "User-Agent": "MinxPanel/5.8" } });
@@ -609,11 +648,91 @@ app.get("/api/plugins/versions", async (req, res) => {
 app.post("/api/plugins/install", async (req, res) => {
   try {
     const { downloadUrl, filename } = req.body;
-    const pluginsDir = path.join(SERVER_DIR, "plugins");
-    fs.mkdirSync(pluginsDir, { recursive: true });
-    await downloadFile(downloadUrl, path.join(pluginsDir, filename));
+    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+    await downloadFile(downloadUrl, path.join(PLUGINS_DIR, filename));
     res.json({ ok: true, filename });
   } catch (e) { res.status(400).json({ error: "External link or download failed: " + e.message }); }
+});
+
+app.get("/api/plugins/list", (req, res) => {
+  try {
+    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+    const list = fs.readdirSync(PLUGINS_DIR)
+      .filter(f => f.toLowerCase().endsWith(".jar"))
+      .map(name => ({
+        name,
+        sizeKB: (fs.statSync(path.join(PLUGINS_DIR, name)).size / 1024).toFixed(1)
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    res.json({ ok: true, plugins: list });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// Safe Auto-Update All Core Plugins (preserves config.yml & worlds; moves old jars to plugins_old_backup)
+app.post("/api/plugins/update-all", async (req, res) => {
+  try {
+    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+    fs.mkdirSync(PLUGINS_OLD_BACKUP_DIR, { recursive: true });
+    addLog("[MinxPanel] Starting safe plugin updater (configs preserved)...");
+
+    const modrinthTargets = [
+      { name: "ViaVersion", slug: "viaversion", match: /^viaversion/i },
+      { name: "ViaBackwards", slug: "viabackwards", match: /^viabackwards/i },
+      { name: "TAB", slug: "tab-was-taken", match: /^tab[-_.]/i },
+      { name: "PlayerKits2", slug: "playerkits-2", match: /playerkits/i },
+      { name: "AxAFKZone", slug: "axafkzone", match: /axafkzone/i },
+      { name: "FastAsyncWorldEdit", slug: "fastasyncworldedit", match: /fastasyncworldedit|fawe/i },
+      { name: "AxPlayerWarps", slug: "axplayerwarps", match: /axplayerwarps/i },
+      { name: "AxTrade", slug: "axtrade", match: /axtrade/i }
+    ];
+
+    const spigetTargets = [
+      { name: "BetterRTP", id: "36081", match: /betterrtp/i, filename: "BetterRTP-latest.jar" },
+      { name: "DailyRewards", id: "84942", match: /dailyrewards|daily-rewards/i, filename: "DailyRewards-latest.jar" }
+    ];
+
+    const files = fs.readdirSync(PLUGINS_DIR).filter(f => f.endsWith(".jar"));
+    const results = [];
+
+    for (const t of modrinthTargets) {
+      try {
+        const r = await fetch(`https://api.modrinth.com/v2/project/${t.slug}/version`, { headers: { "User-Agent": "MinxPanel-Updater/5.8" } });
+        if (!r.ok) { results.push(`âš ï¸ ${t.name}: skipped`); continue; }
+        const versions = await r.json();
+        const latest = versions.find(v => (v.loaders || []).some(l => ["paper", "spigot", "bukkit", "purpur"].includes(l.toLowerCase())) && (v.files || []).some(f => f.filename.endsWith(".jar")));
+        if (!latest) { results.push(`âš ï¸ ${t.name}: no compatible jar`); continue; }
+        const fileObj = latest.files.find(f => f.filename.endsWith(".jar"));
+        files.filter(f => t.match.test(f)).forEach(oldJar => {
+          fs.renameSync(path.join(PLUGINS_DIR, oldJar), path.join(PLUGINS_OLD_BACKUP_DIR, oldJar));
+        });
+        await downloadFile(fileObj.url, path.join(PLUGINS_DIR, fileObj.filename));
+        const msg = `âœ… Updated: ${t.name} -> ${fileObj.filename}`;
+        addLog(msg); results.push(msg);
+      } catch (e) { results.push(`âŒ ${t.name}: ${e.message}`); }
+    }
+
+    for (const t of spigetTargets) {
+      try {
+        const dl = await fetch(`https://api.spiget.org/v2/resources/${t.id}/download`, { redirect: "follow", headers: { "User-Agent": "MinxPanel-Updater/5.8" } });
+        if (!dl.ok) { results.push(`âš ï¸ ${t.name}: HTTP ${dl.status}`); continue; }
+        const buf = Buffer.from(await dl.arrayBuffer());
+        if (buf.length < 10000) { results.push(`âš ï¸ ${t.name}: external link`); continue; }
+        files.filter(f => t.match.test(f)).forEach(oldJar => {
+          fs.renameSync(path.join(PLUGINS_DIR, oldJar), path.join(PLUGINS_OLD_BACKUP_DIR, oldJar));
+        });
+        fs.writeFileSync(path.join(PLUGINS_DIR, t.filename), buf);
+        const msg = `âœ… Updated (Spigot): ${t.name} -> ${t.filename}`;
+        addLog(msg); results.push(msg);
+      } catch (e) { results.push(`âŒ ${t.name}: ${e.message}`); }
+    }
+
+    addLog("[MinxPanel] Safe plugin update complete! Restart server to apply.");
+    res.json({ ok: true, results });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
 const FALLBACK_PAPER_VERSIONS = [
@@ -801,7 +920,7 @@ EOF_SRV
 node -c "$BASE_DIR/panel/server.js"
 
 # 6. Write Ultra-Premium UTF-8 UI (index.html)
-echo "[5/5] Writing Ultra-Premium UTF-8 UI..."
+echo "[5/6] Writing Ultra-Premium UTF-8 UI..."
 cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
 <!DOCTYPE html>
 <html lang="en">
@@ -921,8 +1040,8 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
 
 <header>
   <div class="brand">
-    <button class="menu-btn" onclick="toggleDrawer()">☰</button>
-    <span>⚡ MinxPanel</span>
+    <button class="menu-btn" onclick="toggleDrawer()">â˜°</button>
+    <span>âš¡ MinxPanel</span>
     <span id="statusBadge" class="badge offline">OFFLINE</span>
   </div>
   <div style="font-size:0.82rem;font-weight:900;color:#93c5fd;background:rgba(59,130,246,0.14);padding:4px 10px;border-radius:8px;border:1px solid rgba(59,130,246,0.3)" id="verLabel">26.3</div>
@@ -931,27 +1050,28 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
 <div id="drawerBackdrop" class="drawer-backdrop" onclick="toggleDrawer(false)"></div>
 <aside id="leftDrawer" class="left-drawer">
   <div class="drawer-head">
-    <span>⚡ MinxPanel Pro</span>
-    <button class="btn btn-dark" style="padding:4px 9px" onclick="toggleDrawer(false)">✕</button>
+    <span>âš¡ MinxPanel Pro</span>
+    <button class="btn btn-dark" style="padding:4px 9px" onclick="toggleDrawer(false)">âœ•</button>
   </div>
-  <button class="drawer-item active" onclick="switchTab('console',this)"><span>💻</span>Console</button>
-  <button class="drawer-item" onclick="switchTab('files',this);loadFiles('')"><span>📁</span>Files</button>
-  <button class="drawer-item" onclick="switchTab('plugins',this);searchPlugins(1)"><span>🧩</span>Plugins</button>
-  <button class="drawer-item" onclick="switchTab('versions',this);loadPaperVersions()"><span>📦</span>Version</button>
-  <button class="drawer-item" onclick="switchTab('backups',this);loadBackups()"><span>💾</span>Backup</button>
-  <button class="drawer-item" onclick="switchTab('players',this)"><span>👥</span>Players</button>
-  <button class="drawer-item" onclick="switchTab('props',this);loadProperties()"><span>⚙️</span>Properties</button>
-  <button class="drawer-item" onclick="switchTab('tunnels',this)"><span>🌐</span>Tunnel</button>
+  <button class="drawer-item active" onclick="switchTab('console',this)"><span>ðŸ’»</span>Console</button>
+  <button class="drawer-item" onclick="switchTab('files',this);loadFiles('')"><span>ðŸ“</span>Files</button>
+  <button class="drawer-item" onclick="switchTab('plugins',this);searchPlugins(1)"><span>ðŸ§©</span>Plugins</button>
+  <button class="drawer-item" onclick="switchTab('versions',this);loadPaperVersions()"><span>ðŸ“¦</span>Version</button>
+  <button class="drawer-item" onclick="switchTab('backups',this);loadBackups()"><span>ðŸ’¾</span>Backup</button>
+  <button class="drawer-item" onclick="switchTab('updater',this);loadUpdaterPlugins()"><span>ðŸ”„</span>Plugin Updater</button>
+  <button class="drawer-item" onclick="switchTab('players',this)"><span>ðŸ‘¥</span>Players</button>
+  <button class="drawer-item" onclick="switchTab('props',this);loadProperties()"><span>âš™ï¸</span>Properties</button>
+  <button class="drawer-item" onclick="switchTab('tunnels',this)"><span>ðŸŒ</span>Tunnel</button>
 </aside>
 
 <main>
   <!-- 1. CONSOLE -->
   <div id="tab-console" class="tab active">
     <div class="power-grid">
-      <button class="btn btn-green" onclick="power('start')">▶ Start</button>
-      <button class="btn" onclick="power('restart')">🔄 Restart</button>
-      <button class="btn btn-red" onclick="power('stop')">⏹ Stop</button>
-      <button class="btn btn-dark" onclick="power('kill')">💀 Kill</button>
+      <button class="btn btn-green" onclick="power('start')">â–¶ Start</button>
+      <button class="btn" onclick="power('restart')">ðŸ”„ Restart</button>
+      <button class="btn btn-red" onclick="power('stop')">â¹ Stop</button>
+      <button class="btn btn-dark" onclick="power('kill')">ðŸ’€ Kill</button>
     </div>
     <div class="card" style="padding:11px">
       <div id="consoleBox" class="console-box">Server is offline. Tap Start to boot.</div>
@@ -966,11 +1086,11 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
   <div id="tab-files" class="tab">
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-        <h3 style="margin:0">📁 File Manager (<span id="curPath">/</span>)</h3>
+        <h3 style="margin:0">ðŸ“ File Manager (<span id="curPath">/</span>)</h3>
         <div style="display:flex;gap:6px">
           <button class="btn btn-dark" style="padding:6px 9px" onclick="createNewItem(true)">+ Folder</button>
           <button class="btn btn-dark" style="padding:6px 9px" onclick="createNewItem(false)">+ File</button>
-          <button class="btn btn-dark" style="padding:6px 9px" onclick="goUp()">⬆ Back</button>
+          <button class="btn btn-dark" style="padding:6px 9px" onclick="goUp()">â¬† Back</button>
         </div>
       </div>
       <div class="input-row" style="margin-bottom:8px">
@@ -978,16 +1098,16 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
         <button class="btn btn-green" onclick="uploadFile()">Upload</button>
       </div>
       <div class="input-row" style="margin-bottom:10px">
-        <input type="text" id="fileUrlInput" placeholder="🔗 Auto-download MediaFire or direct file URL here...">
-        <button class="btn" onclick="importFileUrl()">⬇ URL</button>
+        <input type="text" id="fileUrlInput" placeholder="ðŸ”— Auto-download MediaFire or direct file URL here...">
+        <button class="btn" onclick="importFileUrl()">â¬‡ URL</button>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 11px;background:#090d1a;border:1px solid var(--border);border-radius:11px;margin-bottom:8px">
         <label style="display:flex;align-items:center;gap:8px;font-size:0.82rem;font-weight:700;cursor:pointer">
           <input type="checkbox" id="selectAllFiles" style="width:17px;height:17px;flex:none" onchange="toggleAllFiles(this.checked)"> Select All
         </label>
         <div id="bulkFileActions" style="display:none;gap:6px">
-          <button class="btn" style="padding:5px 9px;font-size:0.74rem" onclick="zipSelected()">📦 ZIP</button>
-          <button class="btn btn-red" style="padding:5px 9px;font-size:0.74rem" onclick="deleteSelected()">🗑️ Delete</button>
+          <button class="btn" style="padding:5px 9px;font-size:0.74rem" onclick="zipSelected()">ðŸ“¦ ZIP</button>
+          <button class="btn btn-red" style="padding:5px 9px;font-size:0.74rem" onclick="deleteSelected()">ðŸ—‘ï¸ Delete</button>
         </div>
       </div>
       <div id="fileList"></div>
@@ -997,7 +1117,7 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
       <div style="max-width:400px;margin:18vh auto 0;background:#111827;border:1px solid var(--border);border-radius:16px;padding:16px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--border)">
           <h3 id="actMenuTitle" style="font-size:0.95rem;margin:0;word-break:break-all">File Options</h3>
-          <button class="btn btn-dark" style="padding:4px 9px" onclick="closeModal('fileActionModal')">✕</button>
+          <button class="btn btn-dark" style="padding:4px 9px" onclick="closeModal('fileActionModal')">âœ•</button>
         </div>
         <div id="actMenuButtons" style="display:flex;flex-direction:column;gap:8px"></div>
       </div>
@@ -1007,7 +1127,7 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
       <h3 id="editFileName">Edit File</h3>
       <textarea id="fileEditor" style="width:100%;height:240px;background:#04070f;color:#fff;border:1px solid var(--border);border-radius:10px;padding:10px;font-family:monospace;font-size:0.8rem"></textarea>
       <div class="input-row">
-        <button class="btn btn-green" onclick="saveFile()">💾 Save</button>
+        <button class="btn btn-green" onclick="saveFile()">ðŸ’¾ Save</button>
         <button class="btn btn-dark" onclick="document.getElementById('editorCard').style.display='none'">Close</button>
       </div>
     </div>
@@ -1017,13 +1137,16 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
   <div id="tab-plugins" class="tab">
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-        <h3 style="margin:0">🧩 Plugin Store (Modrinth + Spigot)</h3>
+        <h3 style="margin:0">ðŸ§© Plugin Store (Modrinth + Spigot)</h3>
         <span id="pluginSrvVerBadge" class="badge online">Server: 26.3</span>
       </div>
+      <button id="safeUpdateAllBtn" class="btn btn-green" style="width:100%;margin-bottom:10px;padding:11px" onclick="safeUpdateAllPlugins()">
+        ðŸ”„ Safe Update All Core Plugins (Keeps config.yml)
+      </button>
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:10px">
-        <button class="btn" id="srcAllBtn" onclick="setPluginSource('all')">🌐 All (Both)</button>
-        <button class="btn btn-dark" id="srcModBtn" onclick="setPluginSource('modrinth')">🟢 Modrinth</button>
-        <button class="btn btn-dark" id="srcSpiBtn" onclick="setPluginSource('spigot')">🟠 Spigot</button>
+        <button class="btn" id="srcAllBtn" onclick="setPluginSource('all')">ðŸŒ All (Both)</button>
+        <button class="btn btn-dark" id="srcModBtn" onclick="setPluginSource('modrinth')">ðŸŸ¢ Modrinth</button>
+        <button class="btn btn-dark" id="srcSpiBtn" onclick="setPluginSource('spigot')">ðŸŸ  Spigot</button>
       </div>
       <div class="input-row">
         <input type="text" id="pluginQuery" placeholder="Search plugins (Essentials, LuckPerms, VeinMiner...)" onkeydown="if(event.key==='Enter')searchPlugins(1)">
@@ -1031,9 +1154,9 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
       </div>
       <div id="pluginResults" style="margin-top:12px"></div>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
-        <button class="btn btn-dark" id="prevPluginBtn" onclick="searchPlugins(pluginPage - 1)">◀ Prev</button>
+        <button class="btn btn-dark" id="prevPluginBtn" onclick="searchPlugins(pluginPage - 1)">â—€ Prev</button>
         <span id="pluginPageLabel" style="font-size:0.82rem;color:var(--muted);font-weight:700">Page 1</span>
-        <button class="btn btn-dark" id="nextPluginBtn" onclick="searchPlugins(pluginPage + 1)">Next ▶</button>
+        <button class="btn btn-dark" id="nextPluginBtn" onclick="searchPlugins(pluginPage + 1)">Next â–¶</button>
       </div>
     </div>
   </div>
@@ -1041,7 +1164,7 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
   <div id="pluginDetailModal" style="display:none;position:fixed;inset:0;background:rgba(3,6,14,0.95);z-index:50;overflow-y:auto;padding:16px">
     <div style="max-width:640px;margin:auto;background:#111827;border:1px solid var(--border);border-radius:16px;padding:16px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-        <button class="btn btn-dark" onclick="closeModal('pluginDetailModal')">⬅ Back</button>
+        <button class="btn btn-dark" onclick="closeModal('pluginDetailModal')">â¬… Back</button>
         <span id="detSourceBadge" class="badge online">Modrinth</span>
       </div>
       <div style="display:flex;gap:12px;align-items:center;margin-bottom:12px">
@@ -1051,8 +1174,8 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
           <p id="detMeta" style="font-size:0.76rem;color:var(--muted);margin-top:3px"></p>
         </div>
       </div>
-      <button id="detDownloadBtn" class="btn btn-green" style="width:100%;margin-bottom:14px;padding:12px">⬇ Choose Version & Download</button>
-      <h4 style="font-size:0.88rem;color:#fff;margin-bottom:6px">📋 Features, Commands & Guide:</h4>
+      <button id="detDownloadBtn" class="btn btn-green" style="width:100%;margin-bottom:14px;padding:12px">â¬‡ Choose Version & Download</button>
+      <h4 style="font-size:0.88rem;color:#fff;margin-bottom:6px">ðŸ“‹ Features, Commands & Guide:</h4>
       <div id="detBody" style="background:#04070f;border:1px solid var(--border);border-radius:10px;padding:12px;font-size:0.8rem;line-height:1.55;color:#cbd5e1;white-space:pre-wrap;max-height:360px;overflow-y:auto"></div>
     </div>
   </div>
@@ -1060,7 +1183,7 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
   <div id="pluginVersionModal" style="display:none;position:fixed;inset:0;background:rgba(3,6,14,0.95);z-index:60;overflow-y:auto;padding:16px">
     <div style="max-width:640px;margin:auto;background:#111827;border:1px solid var(--border);border-radius:16px;padding:16px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-        <button class="btn btn-dark" onclick="closeModal('pluginVersionModal')">⬅ Back</button>
+        <button class="btn btn-dark" onclick="closeModal('pluginVersionModal')">â¬… Back</button>
         <span id="verModalSrvBadge" class="badge online">Server: 26.3</span>
       </div>
       <h3 id="verModalTitle" style="font-size:1rem;margin-bottom:4px">Select Plugin Version</h3>
@@ -1074,7 +1197,7 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
     <div class="paper-hero">
       <div>
         <div style="display:flex;align-items:center;gap:8px">
-          <span style="font-size:1.4rem">📄</span>
+          <span style="font-size:1.4rem">ðŸ“„</span>
           <h3 style="margin:0;font-size:1.08rem;color:#fff">PaperMC Engine</h3>
           <span class="badge online" style="font-size:0.65rem">SELECTED</span>
         </div>
@@ -1087,7 +1210,7 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
     </div>
 
     <div class="card">
-      <h3 style="margin-bottom:12px">🎯 Choose PaperMC Version & Build</h3>
+      <h3 style="margin-bottom:12px">ðŸŽ¯ Choose PaperMC Version & Build</h3>
       <label style="display:block;font-size:0.78rem;color:var(--muted);margin-bottom:6px;font-weight:700">1. Select Minecraft Version:</label>
       <select id="paperVersionSelect" style="width:100%;padding:12px;font-size:0.92rem;font-weight:700;margin-bottom:14px;border-color:var(--accent)" onchange="onPaperVerDropdownChange(this.value)">
         <option value="26.3">PaperMC 26.3</option>
@@ -1100,11 +1223,11 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
 
       <label style="display:block;font-size:0.78rem;color:var(--muted);margin-bottom:6px;font-weight:700">2. Select Build Number:</label>
       <select id="paperBuildSelect" style="width:100%;padding:12px;font-size:0.92rem;font-weight:700;margin-bottom:16px" onchange="updateInstallBtnText()">
-        <option value="latest">⚡ Latest Recommended Build</option>
+        <option value="latest">âš¡ Latest Recommended Build</option>
       </select>
 
       <button id="megaInstallBtn" class="btn btn-green" style="width:100%;padding:13px;font-size:0.92rem" onclick="installVersion()">
-        ⬇ Install PaperMC 26.3 (Latest Build)
+        â¬‡ Install PaperMC 26.3 (Latest Build)
       </button>
     </div>
   </div>
@@ -1113,16 +1236,16 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
   <div id="tab-backups" class="tab">
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-        <h3 style="margin:0">💾 Server Backups</h3>
+        <h3 style="margin:0">ðŸ’¾ Server Backups</h3>
         <button class="btn btn-green" onclick="createBackup()">+ Create Backup</button>
       </div>
-      <p style="font-size:0.78rem;color:var(--muted);margin-bottom:8px">🔗 Import Backup from MediaFire or Direct ZIP Link:</p>
+      <p style="font-size:0.78rem;color:var(--muted);margin-bottom:8px">ðŸ”— Import Backup from MediaFire or Direct ZIP Link:</p>
       <div class="input-row"><input type="text" id="backupUrlInput" placeholder="Paste MediaFire or direct .zip link..."></div>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;gap:8px">
         <label style="display:flex;align-items:center;gap:6px;font-size:0.78rem">
           <input type="checkbox" id="backupAutoRestore" checked style="width:16px;height:16px;flex:none"> Auto-Restore after download
         </label>
-        <button class="btn" onclick="importBackupUrl()">⬇ Download & Import</button>
+        <button class="btn" onclick="importBackupUrl()">â¬‡ Download & Import</button>
       </div>
       <div class="input-row" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
         <input type="file" id="backupFileUpload" accept=".zip">
@@ -1130,15 +1253,39 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
       </div>
     </div>
     <div class="card">
-      <h3>📦 Saved Backups</h3>
+      <h3>ðŸ“¦ Saved Backups</h3>
       <div id="backupList"></div>
+    </div>
+  </div>
+
+  <!-- 5B. 1-CLICK PLUGIN UPDATER -->
+  <div id="tab-updater" class="tab">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <h3 style="margin:0">ðŸ”„ 1-Click Plugin Updater</h3>
+        <span class="badge online">Safe Mode</span>
+      </div>
+      <p style="font-size:0.78rem;color:var(--muted);margin-bottom:12px">
+        Ek click mein saare core plugins (ViaVersion, ViaBackwards, TAB, PlayerKits2, AxAFKZone, FastAsyncWorldEdit, AxPlayerWarps, AxTrade, BetterRTP, DailyRewards) latest version par update ho jayenge. Aapki <b>config.yml</b>, data aur world files bilkul safe rahengi!
+      </p>
+      <button id="oneClickUpdaterBtn" class="btn btn-green" style="width:100%;padding:13px;font-size:0.9rem;margin-bottom:10px" onclick="runOneClickUpdater()">
+        ðŸš€ Update All Plugins (1-Click)
+      </button>
+      <div id="updaterLogBox" class="console-box" style="height:150px;display:none"></div>
+    </div>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <h3 style="margin:0">ðŸ“¦ Installed Plugins (<span id="installedPluginCount">0</span>)</h3>
+        <button class="btn btn-dark" style="padding:5px 9px;font-size:0.74rem" onclick="loadUpdaterPlugins()">Refresh</button>
+      </div>
+      <div id="updaterPluginList"></div>
     </div>
   </div>
 
   <!-- 6. PLAYERS -->
   <div id="tab-players" class="tab">
     <div class="card">
-      <h3>👥 Quick Player Actions</h3>
+      <h3>ðŸ‘¥ Quick Player Actions</h3>
       <div class="input-row"><input type="text" id="playerName" placeholder="Minecraft Username"></div>
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px">
         <button class="btn btn-green" onclick="playerCmd('op')">OP</button>
@@ -1152,11 +1299,11 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
   <div id="tab-props" class="tab">
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-        <h3 style="margin:0">⚙️ Server Properties</h3>
-        <button class="btn btn-green" onclick="saveProperties()">💾 Save All</button>
+        <h3 style="margin:0">âš™ï¸ Server Properties</h3>
+        <button class="btn btn-green" onclick="saveProperties()">ðŸ’¾ Save All</button>
       </div>
       <div class="input-row" style="margin-bottom:12px">
-        <input type="text" id="propSearchInput" placeholder="🔍 Filter properties (online, pvp, flight, nether)..." oninput="filterPropBoxes(this.value)">
+        <input type="text" id="propSearchInput" placeholder="ðŸ” Filter properties (online, pvp, flight, nether)..." oninput="filterPropBoxes(this.value)">
       </div>
       <div id="aternosPropsGrid" class="props-grid"></div>
     </div>
@@ -1165,26 +1312,26 @@ cat << 'EOF_HTML' > "$BASE_DIR/panel/index.html"
   <!-- 8. TUNNELS (PLAYIT.GG + MINEKUBE connect-spigot.jar) -->
   <div id="tab-tunnels" class="tab">
     <div class="card">
-      <h3>🌐 1. Playit.gg Tunnel (Public IP / Secret Key)</h3>
+      <h3>ðŸŒ 1. Playit.gg Tunnel (Public IP / Secret Key)</h3>
       <div class="input-row"><input type="text" id="playitKeyInput" placeholder="Paste Playit.gg Secret Key..."></div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">
-        <button class="btn btn-green" onclick="controlPlayit('start')">▶ Connect Playit</button>
-        <button class="btn btn-red" onclick="controlPlayit('stop')">⏹ Stop</button>
+        <button class="btn btn-green" onclick="controlPlayit('start')">â–¶ Connect Playit</button>
+        <button class="btn btn-red" onclick="controlPlayit('stop')">â¹ Stop</button>
       </div>
     </div>
     <div class="card">
-      <h3>🚀 2. MineKube Connect (connect-spigot.jar)</h3>
-      <button id="mkInstallBtn" class="btn btn-green" style="width:100%;margin-bottom:12px" onclick="autoInstallMinekube()">⬇ Auto-Install connect-spigot.jar (MineKube)</button>
+      <h3>ðŸš€ 2. MineKube Connect (connect-spigot.jar)</h3>
+      <button id="mkInstallBtn" class="btn btn-green" style="width:100%;margin-bottom:12px" onclick="autoInstallMinekube()">â¬‡ Auto-Install connect-spigot.jar (MineKube)</button>
       <div class="input-row"><input type="text" id="mkEndpoint" value="minxsmp" placeholder="Endpoint Name (e.g. minxsmp)"></div>
       <div class="input-row"><input type="text" id="mkTokenInput" placeholder="Paste MineKube Token (if given)..."></div>
-      <button class="btn" style="width:100%;margin-top:8px" onclick="saveMkConfig()">💾 Save Endpoint & Token to config.yml</button>
+      <button class="btn" style="width:100%;margin-top:8px" onclick="saveMkConfig()">ðŸ’¾ Save Endpoint & Token to config.yml</button>
     </div>
     <div class="card">
-      <h3>📡 Live Tunnel Logs</h3>
+      <h3>ðŸ“¡ Live Tunnel Logs</h3>
       <div id="tunnelBox" class="console-box" style="height:130px"></div>
     </div>
     <div class="card">
-      <h3>🛠️ Server RAM Settings</h3>
+      <h3>ðŸ› ï¸ Server RAM Settings</h3>
       <div class="input-row"><input type="text" id="setRam" value="6600M" placeholder="e.g. 6600M"></div>
       <button class="btn btn-dark" style="width:100%;margin-top:8px" onclick="saveSettings()">Save RAM</button>
     </div>
@@ -1264,15 +1411,68 @@ async function controlPlayit(action) {
 }
 async function autoInstallMinekube() {
   const btn = document.getElementById("mkInstallBtn");
-  btn.disabled = true; btn.textContent = "⏳ Downloading connect-spigot.jar...";
+  btn.disabled = true; btn.textContent = "â³ Downloading connect-spigot.jar...";
   const r = await (await fetch("/api/minekube/auto-install", { method: "POST" })).json();
-  btn.disabled = false; btn.textContent = "⬇ Auto-Install connect-spigot.jar (MineKube)";
-  alert(r.ok ? `✅ Installed ${r.filename}! Restart server from Console.` : `❌ Error: ${r.error}`);
+  btn.disabled = false; btn.textContent = "â¬‡ Auto-Install connect-spigot.jar (MineKube)";
+  alert(r.ok ? `âœ… Installed ${r.filename}! Restart server from Console.` : `âŒ Error: ${r.error}`);
   refreshStatus();
 }
 async function saveMkConfig() {
   const r = await (await fetch("/api/minekube/save-config", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ endpoint: document.getElementById("mkEndpoint").value, token: document.getElementById("mkTokenInput").value }) })).json();
-  alert(r.ok ? "✅ Endpoint & Token saved in config.yml! Restart server." : "❌ Error: " + r.error);
+  alert(r.ok ? "âœ… Endpoint & Token saved in config.yml! Restart server." : "âŒ Error: " + r.error);
+}
+
+async function safeUpdateAllPlugins() {
+  const btn = document.getElementById("safeUpdateAllBtn");
+  btn.disabled = true; btn.textContent = "â³ Updating core plugins safely...";
+  const r = await (await fetch("/api/plugins/update-all", { method: "POST" })).json();
+  btn.disabled = false; btn.textContent = "ðŸ”„ Safe Update All Core Plugins (Keeps config.yml)";
+  if (r.ok) {
+    alert((r.results || []).join("\n") + "\n\nRestart server from Console to load updated plugins.");
+  } else {
+    alert("âŒ Error: " + r.error);
+  }
+  refreshStatus();
+}
+
+async function loadUpdaterPlugins() {
+  const box = document.getElementById("updaterPluginList");
+  box.innerHTML = "<p style='font-size:0.8rem;color:var(--muted)'>Loading installed plugins...</p>";
+  try {
+    const r = await (await fetch("/api/plugins/list")).json();
+    const list = r.plugins || [];
+    document.getElementById("installedPluginCount").textContent = list.length;
+    box.innerHTML = list.map(p => `
+      <div class="list-item">
+        <span style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">ðŸ§© ${p.name}</span>
+        <span style="font-size:0.72rem;color:var(--muted)">${p.sizeKB} KB</span>
+      </div>`).join("") || "<p style='font-size:0.8rem;color:var(--muted)'>No .jar plugins found.</p>";
+  } catch (e) {
+    box.innerHTML = "<p style='font-size:0.8rem;color:#f87171'>Failed to load plugins.</p>";
+  }
+}
+
+async function runOneClickUpdater() {
+  const btn = document.getElementById("oneClickUpdaterBtn");
+  const logBox = document.getElementById("updaterLogBox");
+  btn.disabled = true;
+  btn.textContent = "â³ Updating all plugins safely...";
+  logBox.style.display = "block";
+  logBox.textContent = "Starting 1-Click Safe Plugin Updater...\n(Old jars will be moved to /data/server/plugins_old_backup)";
+  try {
+    const r = await (await fetch("/api/plugins/update-all", { method: "POST" })).json();
+    if (r.ok) {
+      logBox.textContent = (r.results || []).join("\n") + "\n\nâœ… Done! Restart server from Console to apply updates.";
+      loadUpdaterPlugins();
+    } else {
+      logBox.textContent = "âŒ Error: " + (r.error || "Unknown error");
+    }
+  } catch (e) {
+    logBox.textContent = "âŒ Request failed: " + e.message;
+  }
+  btn.disabled = false;
+  btn.textContent = "ðŸš€ Update All Plugins (1-Click)";
+  refreshStatus();
 }
 
 async function loadFiles(p) {
@@ -1293,9 +1493,9 @@ async function loadFiles(p) {
     div.innerHTML = `
       <input type="checkbox" class="file-chk" value="${full}" style="width:17px;height:17px;flex:none" onchange="updateBulkBar()">
       <span style="flex:1;min-width:0;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" onclick="${item.isDir ? `loadFiles('${safeFull}')` : `editFile('${safeFull}')`}">
-        ${item.isDir ? "📁" : (item.name.endsWith(".zip") ? "🗜️" : "📄")} ${item.name}
+        ${item.isDir ? "ðŸ“" : (item.name.endsWith(".zip") ? "ðŸ—œï¸" : "ðŸ“„")} ${item.name}
       </span>
-      <button class="btn btn-dark" style="padding:4px 10px;font-size:1rem;font-weight:900;line-height:1" onclick="openFileMenu('${safeFull}','${safeName}',${item.isDir})">⋮</button>
+      <button class="btn btn-dark" style="padding:4px 10px;font-size:1rem;font-weight:900;line-height:1" onclick="openFileMenu('${safeFull}','${safeName}',${item.isDir})">â‹®</button>
     `;
     box.appendChild(div);
   });
@@ -1304,13 +1504,13 @@ function toggleAllFiles(checked) { document.querySelectorAll(".file-chk").forEac
 function getSelectedPaths() { return Array.from(document.querySelectorAll(".file-chk:checked")).map(c => c.value); }
 function updateBulkBar() { document.getElementById("bulkFileActions").style.display = getSelectedPaths().length ? "flex" : "none"; }
 function openFileMenu(fullPath, name, isDir) {
-  document.getElementById("actMenuTitle").textContent = (isDir ? "📁 " : "📄 ") + name;
+  document.getElementById("actMenuTitle").textContent = (isDir ? "ðŸ“ " : "ðŸ“„ ") + name;
   const sp = fullPath.replace(/'/g, "\\'"), sn = name.replace(/'/g, "\\'");
-  let btns = `<button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');renameItem('${sp}','${sn}')">✏️ Rename</button>
-              <button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');zipSingle('${sp}')">📦 Archive (ZIP)</button>`;
-  if (!isDir && name.toLowerCase().endsWith(".zip")) btns += `<button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');extractZip('${sp}')">📂 Extract (Unzip)</button>`;
-  if (!isDir) btns += `<button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');window.location.href='/api/files/download?path='+encodeURIComponent('${sp}')">📥 Download</button>`;
-  btns += `<button class="btn btn-red" style="text-align:left;margin-top:4px" onclick="closeModal('fileActionModal');delFile('${sp}')">🗑️ Delete</button>`;
+  let btns = `<button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');renameItem('${sp}','${sn}')">âœï¸ Rename</button>
+              <button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');zipSingle('${sp}')">ðŸ“¦ Archive (ZIP)</button>`;
+  if (!isDir && name.toLowerCase().endsWith(".zip")) btns += `<button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');extractZip('${sp}')">ðŸ“‚ Extract (Unzip)</button>`;
+  if (!isDir) btns += `<button class="btn btn-dark" style="text-align:left" onclick="closeModal('fileActionModal');window.location.href='/api/files/download?path='+encodeURIComponent('${sp}')">ðŸ“¥ Download</button>`;
+  btns += `<button class="btn btn-red" style="text-align:left;margin-top:4px" onclick="closeModal('fileActionModal');delFile('${sp}')">ðŸ—‘ï¸ Delete</button>`;
   document.getElementById("actMenuButtons").innerHTML = btns;
   document.getElementById("fileActionModal").style.display = "block";
 }
@@ -1329,16 +1529,16 @@ async function renameItem(oldPath, oldName) {
 }
 async function zipSingle(p) {
   const r = await (await fetch("/api/files/zip", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ paths: [p], currentDir }) })).json();
-  alert(r.ok ? "📦 Created " + r.zipName : "❌ " + r.error); loadFiles(currentDir);
+  alert(r.ok ? "ðŸ“¦ Created " + r.zipName : "âŒ " + r.error); loadFiles(currentDir);
 }
 async function zipSelected() {
   const paths = getSelectedPaths(); if (!paths.length) return;
   const r = await (await fetch("/api/files/zip", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ paths, currentDir }) })).json();
-  alert(r.ok ? "📦 Created " + r.zipName : "❌ " + r.error); loadFiles(currentDir);
+  alert(r.ok ? "ðŸ“¦ Created " + r.zipName : "âŒ " + r.error); loadFiles(currentDir);
 }
 async function extractZip(p) {
   const r = await (await fetch("/api/files/extract", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ path: p }) })).json();
-  alert(r.ok ? "📂 Extracted!" : "❌ " + r.error); loadFiles(currentDir);
+  alert(r.ok ? "ðŸ“‚ Extracted!" : "âŒ " + r.error); loadFiles(currentDir);
 }
 async function deleteSelected() {
   const paths = getSelectedPaths(); if (!paths.length || !confirm(`Delete ${paths.length} selected items?`)) return;
@@ -1362,8 +1562,8 @@ async function importFileUrl() {
   if (!url) return alert("Paste a MediaFire or direct URL!");
   alert("Auto-downloading file...");
   const r = await (await fetch("/api/files/import-url", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ url, path: currentDir }) })).json();
-  if (r.ok) { alert("✅ Downloaded: " + r.filename); document.getElementById("fileUrlInput").value = ""; loadFiles(currentDir); }
-  else alert("❌ " + r.error);
+  if (r.ok) { alert("âœ… Downloaded: " + r.filename); document.getElementById("fileUrlInput").value = ""; loadFiles(currentDir); }
+  else alert("âŒ " + r.error);
 }
 async function delFile(p) { if (!confirm("Delete " + p + "?")) return; await fetch("/api/files/delete", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ path: p }) }); loadFiles(currentDir); }
 
@@ -1386,8 +1586,8 @@ async function searchPlugins(page = 1) {
   document.getElementById("prevPluginBtn").disabled = pluginPage <= 1;
   document.getElementById("nextPluginBtn").disabled = hits.length === 0;
   box.innerHTML = hits.map(h => {
-    const compatBadge = h.compatible ? '<span class="badge online" style="font-size:0.66rem">✅ Compatible</span>' : '<span class="badge offline" style="font-size:0.66rem">⚠️ Check Version</span>';
-    const srcTag = h.source === "modrinth" ? "🟢 Modrinth" : "🟠 Spigot";
+    const compatBadge = h.compatible ? '<span class="badge online" style="font-size:0.66rem">âœ… Compatible</span>' : '<span class="badge offline" style="font-size:0.66rem">âš ï¸ Check Version</span>';
+    const srcTag = h.source === "modrinth" ? "ðŸŸ¢ Modrinth" : "ðŸŸ  Spigot";
     const versPreview = (h.versions || []).slice(-3).join(", ") || "Universal";
     const safeTitle = h.title.replace(/'/g, "\\'");
     return `<div class="list-item" style="gap:10px;align-items:flex-start;padding:12px 6px">
@@ -1395,9 +1595,9 @@ async function searchPlugins(page = 1) {
       <div style="flex:1;min-width:0;cursor:pointer" onclick="openPluginDetails('${h.source}','${h.id}')">
         <div style="font-weight:700;color:#fff;font-size:0.9rem">${h.title}</div>
         <div style="font-size:0.74rem;color:var(--muted);margin:2px 0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${h.description}</div>
-        <div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin-top:4px">${compatBadge}<span style="font-size:0.68rem;color:#93c5fd">${srcTag} • MC: ${versPreview}</span></div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin-top:4px">${compatBadge}<span style="font-size:0.68rem;color:#93c5fd">${srcTag} â€¢ MC: ${versPreview}</span></div>
       </div>
-      <button class="btn btn-green" style="padding:7px 11px;font-size:0.76rem;flex-shrink:0" onclick="openVersionSelector('${h.source}','${h.id}','${safeTitle}')">⬇ Download</button>
+      <button class="btn btn-green" style="padding:7px 11px;font-size:0.76rem;flex-shrink:0" onclick="openVersionSelector('${h.source}','${h.id}','${safeTitle}')">â¬‡ Download</button>
     </div>`;
   }).join("") || "<p style='font-size:0.82rem;color:var(--muted);text-align:center'>No plugins found.</p>";
 }
@@ -1409,7 +1609,7 @@ async function openPluginDetails(source, id) {
   document.getElementById("detIcon").src = d.icon;
   document.getElementById("detTitle").textContent = d.title;
   document.getElementById("detSourceBadge").textContent = d.source;
-  document.getElementById("detMeta").textContent = `Downloads: ${(d.downloads || 0).toLocaleString()} • Versions: ${(d.versions || []).slice(-5).join(", ") || "All"}`;
+  document.getElementById("detMeta").textContent = `Downloads: ${(d.downloads || 0).toLocaleString()} â€¢ Versions: ${(d.versions || []).slice(-5).join(", ") || "All"}`;
   document.getElementById("detBody").textContent = d.body;
   document.getElementById("detDownloadBtn").onclick = () => { closeModal("pluginDetailModal"); openVersionSelector(source, id, d.title); };
 }
@@ -1421,7 +1621,7 @@ async function openVersionSelector(source, id, title) {
   const data = await (await fetch(`/api/plugins/versions?source=${source}&id=${id}`)).json();
   document.getElementById("verModalSrvBadge").textContent = "Server: " + data.srvVer;
   listBox.innerHTML = (data.versions || []).map(v => {
-    const badge = v.compatible ? '<span class="badge online" style="font-size:0.66rem">✅ Compatible</span>' : '<span class="badge offline" style="font-size:0.66rem">⚠️ Incompatible</span>';
+    const badge = v.compatible ? '<span class="badge online" style="font-size:0.66rem">âœ… Compatible</span>' : '<span class="badge offline" style="font-size:0.66rem">âš ï¸ Incompatible</span>';
     const mcList = (v.gameVersions || []).slice(-4).join(", ") || "Any";
     return `<div class="list-item" style="gap:8px"><div style="flex:1;min-width:0"><div style="font-weight:700;color:#fff;font-size:0.84rem">${v.name}</div><div style="margin-top:3px">${badge} <span style="font-size:0.7rem;color:var(--muted)">MC: ${mcList}</span></div></div><button class="btn btn-green" style="padding:6px 10px;font-size:0.75rem" onclick="installSpecificVersion('${v.downloadUrl}','${v.filename}')">Install</button></div>`;
   }).join("") || "<p style='color:var(--muted)'>No versions found.</p>";
@@ -1429,7 +1629,7 @@ async function openVersionSelector(source, id, title) {
 async function installSpecificVersion(downloadUrl, filename) {
   alert("Downloading " + filename + "...");
   const r = await (await fetch("/api/plugins/install", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ downloadUrl, filename }) })).json();
-  if (r.ok) { alert("✅ Installed " + r.filename + "!"); closeModal("pluginVersionModal"); } else alert("❌ " + r.error);
+  if (r.ok) { alert("âœ… Installed " + r.filename + "!"); closeModal("pluginVersionModal"); } else alert("âŒ " + r.error);
 }
 
 async function loadPaperVersions() {
@@ -1451,30 +1651,30 @@ async function onPaperVerDropdownChange(ver) {
   if (!ver) return;
   selectedPaperVer = ver;
   const bSel = document.getElementById("paperBuildSelect");
-  bSel.innerHTML = '<option value="latest">⚡ Loading builds...</option>';
+  bSel.innerHTML = '<option value="latest">âš¡ Loading builds...</option>';
   updateInstallBtnText();
   try {
     const bData = await (await fetch("/api/paper/builds/" + encodeURIComponent(ver))).json();
     const builds = bData.builds || [];
     bSel.innerHTML = (builds.length && builds[0] !== "latest")
       ? builds.map((b, i) => i === 0 ? `<option value="${b}">Build #${b} (Latest Recommended)</option>` : `<option value="${b}">Build #${b}</option>`).join("")
-      : '<option value="latest">⚡ Latest Recommended Build</option>';
-  } catch (e) { bSel.innerHTML = '<option value="latest">⚡ Latest Recommended Build</option>'; }
+      : '<option value="latest">âš¡ Latest Recommended Build</option>';
+  } catch (e) { bSel.innerHTML = '<option value="latest">âš¡ Latest Recommended Build</option>'; }
   updateInstallBtnText();
 }
 function updateInstallBtnText() {
   const bVal = document.getElementById("paperBuildSelect").value || "latest";
   const bLabel = bVal === "latest" ? "Latest Build" : "Build #" + bVal;
-  document.getElementById("megaInstallBtn").textContent = `⬇ Install PaperMC ${selectedPaperVer} (${bLabel})`;
+  document.getElementById("megaInstallBtn").textContent = `â¬‡ Install PaperMC ${selectedPaperVer} (${bLabel})`;
 }
 async function installVersion() {
   const build = document.getElementById("paperBuildSelect").value || "latest";
   const btn = document.getElementById("megaInstallBtn");
-  btn.disabled = true; btn.textContent = `⏳ Downloading PaperMC ${selectedPaperVer}...`;
+  btn.disabled = true; btn.textContent = `â³ Downloading PaperMC ${selectedPaperVer}...`;
   const r = await (await fetch("/api/version/install", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ version: selectedPaperVer, build }) })).json();
   btn.disabled = false; updateInstallBtnText();
-  if (r.ok) { alert(`✅ PaperMC ${r.version} (Build #${r.build}) Installed!`); loadPaperVersions(); refreshStatus(); }
-  else alert("❌ " + r.error);
+  if (r.ok) { alert(`âœ… PaperMC ${r.version} (Build #${r.build}) Installed!`); loadPaperVersions(); refreshStatus(); }
+  else alert("âŒ " + r.error);
 }
 
 async function loadBackups() {
@@ -1486,7 +1686,7 @@ async function loadBackups() {
         <div style="font-size:0.72rem;color:var(--muted)">${b.sizeMB} MB</div>
       </div>
       <button class="btn btn-green" style="padding:5px 8px;font-size:0.72rem" onclick="restoreBackup('${b.name}')">Restore</button>
-      <button class="btn btn-dark" style="padding:5px 8px;font-size:0.72rem" onclick="window.location.href='/api/backups/download?name='+encodeURIComponent('${b.name}')">⬇</button>
+      <button class="btn btn-dark" style="padding:5px 8px;font-size:0.72rem" onclick="window.location.href='/api/backups/download?name='+encodeURIComponent('${b.name}')">â¬‡</button>
       <button class="btn btn-red" style="padding:5px 8px;font-size:0.72rem" onclick="deleteBackup('${b.name}')">Del</button>
     </div>`).join("") || "<p style='font-size:0.8rem;color:var(--muted)'>No backups yet.</p>";
 }
@@ -1497,16 +1697,16 @@ async function importBackupUrl() {
   if (!url) return alert("Paste a MediaFire or direct .zip URL!");
   alert("Downloading backup from URL...");
   const r = await (await fetch("/api/backups/import-url", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ url, autoRestore }) })).json();
-  if (r.ok) { alert(r.restored ? "✅ Downloaded & Restored Safely!" : "✅ Downloaded: " + r.name); document.getElementById("backupUrlInput").value = ""; loadBackups(); }
-  else alert("❌ " + r.error);
+  if (r.ok) { alert(r.restored ? "âœ… Downloaded & Restored Safely!" : "âœ… Downloaded: " + r.name); document.getElementById("backupUrlInput").value = ""; loadBackups(); }
+  else alert("âŒ " + r.error);
 }
 async function uploadBackupFile() {
   const f = document.getElementById("backupFileUpload").files[0]; if (!f) return;
   const fd = new FormData(); fd.append("file", f);
   await fetch("/api/backups/upload", { method: "POST", body: fd });
-  alert("✅ Uploaded!"); loadBackups();
+  alert("âœ… Uploaded!"); loadBackups();
 }
-async function restoreBackup(name) { if (!confirm("Restore " + name + "?")) return; await fetch("/api/backups/restore", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name }) }); alert("✅ Restored Safely!"); }
+async function restoreBackup(name) { if (!confirm("Restore " + name + "?")) return; await fetch("/api/backups/restore", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name }) }); alert("âœ… Restored Safely!"); }
 async function deleteBackup(name) { if (!confirm("Delete " + name + "?")) return; await fetch("/api/backups/delete", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name }) }); loadBackups(); }
 
 const ATERNOS_SCHEMA = [
@@ -1582,11 +1782,11 @@ async function saveProperties() {
     props[key] = el.type === "checkbox" ? (el.checked ? "true" : "false") : el.value;
   });
   await fetch("/api/properties", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ props }) });
-  alert("✅ All Server Properties Saved! Restart server to apply.");
+  alert("âœ… All Server Properties Saved! Restart server to apply.");
 }
 async function saveSettings() {
   await fetch("/api/settings", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ ram: document.getElementById("setRam").value }) });
-  alert("✅ RAM Saved!");
+  alert("âœ… RAM Saved!");
 }
 </script>
 </body>
@@ -1594,12 +1794,19 @@ async function saveSettings() {
 EOF_HTML
 
 # 7. Free port 8080 safely & start panel
-fuser -k 8080/tcp 2>/dev/null || pkill -9 -f "node $BASE_DIR/panel/server.js" || true
+echo "[6/6] Freeing port 8080 & starting MinxPanel Mobile Pro v5.8..."
+if command -v fuser >/dev/null 2>&1; then
+  fuser -k 8080/tcp 2>/dev/null || true
+elif command -v lsof >/dev/null 2>&1; then
+  PID=$(lsof -t -i:8080 2>/dev/null || true)
+  [ -n "$PID" ] && kill -9 $PID 2>/dev/null || true
+fi
+pkill -9 -f "node $BASE_DIR/panel/server.js" 2>/dev/null || true
 sleep 1
 nohup node "$BASE_DIR/panel/server.js" > "$BASE_DIR/panel/panel.log" 2>&1 &
 sleep 2
 
 echo "=================================================="
-echo " ✅ MinxPanel Mobile Pro v5.8 Final Ready!"
+echo " âœ… MinxPanel Mobile Pro v5.8 Final Ready!"
 echo "=================================================="
 cat "$BASE_DIR/panel/panel.log"
