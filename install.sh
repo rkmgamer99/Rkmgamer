@@ -208,28 +208,59 @@ function checkTabJarPresence() {
   } catch (e) {}
 }
 
+// === FIXED: MediaFire & Direct Link Downloader with curl fallback ===
 async function downloadFile(url, dest) {
-  const res = await fetch(url, {
-    redirect: "follow",
-    headers: { "User-Agent": "Mozilla/5.0 (MinxPanel/5.9)" }
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+  try {
+    const res = await fetch(url, {
+      redirect: "follow",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "*/*"
+      }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (ct.includes("text/html") && (url.includes("mediafire.com") || dest.endsWith(".zip") || dest.endsWith(".jar"))) {
+      throw new Error("Got HTML page instead of file. Falling back to curl...");
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 100) throw new Error("Downloaded file is empty or invalid");
+    fs.writeFileSync(dest, buf);
+  } catch (err) {
+    execSync(`curl -fsSL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "${url}" -o "${dest}"`);
+    if (!fs.existsSync(dest) || fs.statSync(dest).size < 100) {
+      throw new Error("Download failed (check if link is public and direct)");
+    }
+  }
 }
 
 async function resolveDirectDownloadUrl(inputUrl) {
   const url = (inputUrl || "").trim();
   if (!url) throw new Error("URL is required");
   if (url.includes("mediafire.com/file/") || url.includes("mediafire.com/download/")) {
-    const pageRes = await fetch(url, {
-      redirect: "follow",
-      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
-    });
-    const html = await pageRes.text();
-    const match1 = html.match(/href=["'](https:\/\/download[0-9]*\.mediafire\.com\/[^"']+)["']/i);
-    if (match1 && match1[1]) return match1[1].replace(/&amp;/g, "&");
-    const match2 = html.match(/id=["']downloadButton["'][^>]*href=["']([^"']+)["']/i);
-    if (match2 && match2[1]) return match2[1].replace(/&amp;/g, "&");
+    let html = "";
+    try {
+      const pageRes = await fetch(url, {
+        redirect: "follow",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        }
+      });
+      html = await pageRes.text();
+    } catch (e) {
+      html = execSync(`curl -fsSL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "${url}"`).toString("utf8");
+    }
+    const patterns = [
+      /href=["'](https?:\/\/download[0-9]*\.mediafire\.com\/[^"']+)["']/i,
+      /id=["']downloadButton["'][^>]*href=["']([^"']+)["']/i,
+      /aria-label=["']Download file["'][^>]*href=["']([^"']+)["']/i,
+      /window\.location\.href\s*=\s*["'](https?:\/\/download[0-9]*\.mediafire\.com\/[^"']+)["']/i
+    ];
+    for (const re of patterns) {
+      const m = html.match(re);
+      if (m && m[1]) return m[1].replace(/&amp;/g, "&");
+    }
     throw new Error("Could not extract MediaFire direct link. Make sure the file is public.");
   }
   return url;
